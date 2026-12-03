@@ -41,7 +41,7 @@ jobs:
       matrix:
         # x86_64 on lupine, aarch64 on 22.04. The wheels build in cibuildwheel's
         # manylinux containers, so their glibc baseline is the container's.
-        os: [lupine, ubuntu-22.04-arm]
+        os: [lupine, lupine-ubuntu-22.04-arm]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
