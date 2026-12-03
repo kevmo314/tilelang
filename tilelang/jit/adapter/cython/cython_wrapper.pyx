@@ -1,4 +1,11 @@
 # cython: language_level=3
+# cython: freethreading_compatible=True
+#
+# This module runs without the GIL on free-threaded CPython. It has no
+# module-level state, and a CythonKernelWrapper is configured once, by the
+# adapter that creates it, before it can be called: `forward` only reads the
+# wrapper's attributes and keeps everything that belongs to one call in locals.
+# Keep it that way, or guard new shared state, when changing this file.
 
 import torch
 cimport cython
