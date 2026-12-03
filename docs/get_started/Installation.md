@@ -33,6 +33,14 @@ After installing tilelang, you can verify the installation by running:
 python -c "import tilelang; print(tilelang.__version__)"
 ```
 
+### Free-threaded CPython
+
+Free-threaded CPython 3.14 (`python3.14t`) cannot load the `abi3` wheels, so it has its own `cp314-cp314t` wheels for Linux x86_64 and aarch64. On other platforms, build from source.
+
+Importing tilelang keeps the GIL disabled. Compiling and calling kernels from several threads is covered by `testing/python/jit/test_tilelang_jit_threads.py`, on the CPU and CUDA targets. The Ascend and PTO extension modules do not declare free-threading support, so importing one of those turns the GIL back on, with a `RuntimeWarning` from CPython. The autotuner, the profiler and the other targets have not been checked under concurrent use.
+
+Callbacks registered with `register_cuda_postproc` and its siblings, and the registries behind `tvm_ffi.register_global_func`, are process-wide and not synchronized: register from one thread, before other threads compile.
+
 ### Installing on AMD GPUs (ROCm)
 
 The Linux x86_64 wheels on PyPI are fat CUDA+ROCm builds: the same `pip install tilelang` works on AMD GPUs, and no source build or separate package index is required. Two things differ from the CUDA flow:

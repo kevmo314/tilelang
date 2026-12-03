@@ -23,6 +23,8 @@ on:
       - .github/scripts/**
       # Exercised by the GPU wheel-test job below.
       - maint/scripts/smoke_test_wheel.py
+      # Exercised against the free-threaded wheels below.
+      - testing/python/jit/test_tilelang_jit_threads.py
       # Type aliases can affect package import/build behavior.
       - tilelang/_typing.py
   release:
@@ -125,7 +127,10 @@ jobs:
           # CUDA 13.4 and its Windows ARM64 PyTorch wheel are developer previews.
           - { runner: windows-11-arm, toolkit: "CUDA-13.4", test_backends: "cu134", torch_backend: "cu134", torch_package: "torch==2.14.0.dev20260728+cu134", torch_index_url: "https://pypi.nvidia.com/nvtorch_oot_nightly/", python_version: "3.13" }
           - { runner: macos-latest, toolkit: "Metal", python_version: "3.10" }
-          # - "3.14t"  # let user to build from source for now
+          # Free-threaded CPython cannot load abi3 wheels, so it needs its own
+          # version-specific wheels until abi3t (PEP 803) is usable.
+          - { runner: ubuntu-latest, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.14t", test_python_version: "3.14t" }
+          - { runner: ubuntu-24.04-arm, toolkit: "CUDA-13.0", test_backends: "cu130", python_version: "3.14t", test_python_version: "3.14t" }
           # TODO: Add cp315-abi3.abi3t after PEP 803
       fail-fast: false
     timeout-minutes: 120
@@ -329,6 +334,21 @@ jobs:
                 cd /
                 uv run --no-project -- python -c "import tilelang; print(tilelang.__version__)"
               )
+              if [[ "${{ matrix.target.python_version }}" == *t ]]; then
+                # CPython turns the GIL back on, with a RuntimeWarning, when an
+                # extension module does not declare that it runs without it.
+                # The threaded JIT tests then compile and run CPU kernels from
+                # several threads at once. Run from RUNNER_TEMP so that
+                # `import tilelang` resolves to the installed wheel.
+                uv pip install -v pytest
+                cp testing/python/jit/test_tilelang_jit_threads.py "${RUNNER_TEMP}/"
+                (
+                  set -e
+                  cd "${RUNNER_TEMP}"
+                  uv run --no-project -- python -W error::RuntimeWarning -c "import sys, tilelang; assert not sys._is_gil_enabled()"
+                  uv run --no-project -- python -m pytest --verbose -p no:cacheprovider test_tilelang_jit_threads.py
+                )
+              fi
               deactivate
               rm -rf test-venv
             )
@@ -364,7 +384,7 @@ jobs:
       - name: Test built wheels with different CUDA
         if: contains(matrix.target.toolkit, 'CUDA') && runner.os != 'Windows'
         run: |
-          export UV_PYTHON=3.12
+          export UV_PYTHON="${{ matrix.target.test_python_version || '3.12' }}"
           VERSION_LOG=$(mktemp)
           for UV_TORCH_BACKEND in ${{ matrix.target.test_backends }}; do
             export UV_TORCH_BACKEND
@@ -589,7 +609,9 @@ jobs:
           export TILELANG_DISABLE_CACHE=1
 
           ls -lh wheelhouse/
-          for WHEEL in wheelhouse/*.whl; do
+          # The artifacts also hold free-threaded wheels, which this job's
+          # interpreter cannot install; test the abi3 wheel.
+          for WHEEL in wheelhouse/*-abi3-*.whl; do
             echo "Testing wheel: ${WHEEL}"
             (
               set -e
@@ -710,7 +732,7 @@ jobs:
           # fat wheel is a single abi3 artifact (pyproject: wheel.py-api =
           # "cp39"), so it installs into every Python version of the matrix.
           ls -lh wheelhouse/
-          WHEEL="$(ls wheelhouse/*.whl 2>/dev/null | head -n 1 || true)"
+          WHEEL="$(ls wheelhouse/*-abi3-*.whl 2>/dev/null | head -n 1 || true)"
           if [[ -z "${WHEEL}" ]]; then
             echo "::error::no wheel artifact found in wheelhouse/"
             exit 1
