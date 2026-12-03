@@ -6,6 +6,7 @@ from tvm import IRModule
 from tvm.target import Target
 
 from .utils import (
+    is_ascend_target,
     is_metal_target,
     is_cutedsl_target,
     match_declare_kernel,
@@ -22,10 +23,35 @@ import logging
 import textwrap
 from tvm.tirx.stmt_functor import post_order_visit
 
+# The dynamic shared memory limit is a per-device attribute of the kernel, so it
+# is raised on every device the kernel launches on: at init() for the current
+# device, and before a launch on any device not seen yet.
 PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY = """
-    cudaError_t result_{0} = cudaFuncSetAttribute({0}, cudaFuncAttributeMaxDynamicSharedMemorySize, {1});
-    if (result_{0} != cudaSuccess) {{
-        snprintf(error_buf, ERROR_BUF_SIZE, "Failed to set the allowed dynamic shared memory size to %d with error: %s", {1}, cudaGetErrorString(result_{0}));
+static std::atomic<unsigned long long> {0}_smem_devices{{0}};
+
+static int {0}_set_dynamic_smem() {{
+    int device = 0;
+    cudaError_t query = cudaGetDevice(&device);
+    if (query != cudaSuccess) {{
+        snprintf(error_buf, ERROR_BUF_SIZE, "Failed to get the current device: %s", cudaGetErrorString(query));
+        return -1;
+    }}
+    unsigned long long bit = device < 64 ? 1ull << device : 0;
+    if (bit && ({0}_smem_devices.load(std::memory_order_relaxed) & bit)) {{
+        return 0;
+    }}
+    cudaError_t result = cudaFuncSetAttribute({0}, cudaFuncAttributeMaxDynamicSharedMemorySize, {1});
+    if (result != cudaSuccess) {{
+        snprintf(error_buf, ERROR_BUF_SIZE, "Failed to set the allowed dynamic shared memory size to %d with error: %s", {1}, cudaGetErrorString(result));
+        return -1;
+    }}
+    {0}_smem_devices.fetch_or(bit, std::memory_order_relaxed);
+    return 0;
+}}
+"""
+
+PREDEF_CALL_SET_DYNAMIC_MEMORY = """
+    if ({0}_set_dynamic_smem() != 0) {{
         return -1;
     }}
 """
@@ -56,7 +82,7 @@ PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY_HIP = """
     return 0;
 """
 
-PREDEF_INIT_FUNC = """
+PREDEF_ERROR_BUF = """
 #ifdef _WIN32
 #define TL_EXPORT __declspec(dllexport)
 #else
@@ -69,13 +95,17 @@ static char error_buf[ERROR_BUF_SIZE];
 extern "C" TL_EXPORT const char* get_last_error() {{
     return error_buf;
 }}
+"""
 
+PREDEF_INIT_BODY = """
 extern "C" TL_EXPORT int init() {{
     error_buf[0] = '\\0';
     {0}
     return 0;
 }}
 """
+
+PREDEF_INIT_FUNC = PREDEF_ERROR_BUF + PREDEF_INIT_BODY
 
 PREDEF_HOST_FUNC = """
 extern "C" TL_EXPORT int call({}) {{
@@ -228,6 +258,7 @@ class TLCUDASourceWrapper:
         "float8_e5m2": "fp8_e5_t",
         "float64": "double",
         "int64": "int64_t",
+        "uint64": "uint64_t",
         "int32": "int",
         "uint32": "unsigned int",
         "bool": "int8_t",
@@ -351,6 +382,7 @@ class TLCUDASourceWrapper:
             smem_str = 0 if dynamic_smem_buf is None else dynamic_smem_buf
             init_l2_persistent_map = self.generate_l2_persistent_map(function_name)
             kernel_launch_code += init_l2_persistent_map
+            kernel_launch_code += self.get_dynamic_smem_call(function_name)
 
             if self.use_cooperative_groups[function_name]:
                 args_list = parse_function_call_args(declaration, function_args, function_params, desc_name_map, desc_name_var_map)
@@ -569,16 +601,19 @@ class TLCUDASourceWrapper:
             return KERNEL_CLUSTER_LAUNCH_FUNC_CODE.format(grid_str, block_str, smem_str, call_args, function_name, *cluster_dims)
 
     def get_init_func(self):
-        # Initialize an empty string for the CUDA function call
-        call_str = """"""
-        # If dynamic shared memory buffer is specified, prepare the cudaFuncSetAttribute call
+        setters = ""
+        call_str = ""
         for function_name, dynamic_smem_buf in self.dynamic_smem_buf.items():
             if dynamic_smem_buf is not None:
-                # Format the cudaFuncSetAttribute call for dynamic shared memory
-                call_str += PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY.format(function_name, dynamic_smem_buf)
-        # Format the initialization function using the call_str
-        init_funcs = PREDEF_INIT_FUNC.format(call_str)
-        return init_funcs
+                setters += PREDEF_ATTRIBUTE_SET_DYNAMIC_MEMORY.format(function_name, dynamic_smem_buf)
+                call_str += self.get_dynamic_smem_call(function_name)
+        return "#include <atomic>\n" + PREDEF_ERROR_BUF.format() + setters + PREDEF_INIT_BODY.format(call_str)
+
+    def get_dynamic_smem_call(self, function_name: str) -> str:
+        """Code raising `function_name`'s dynamic shared memory limit on the current device."""
+        if self.dynamic_smem_buf.get(function_name) is None:
+            return ""
+        return PREDEF_CALL_SET_DYNAMIC_MEMORY.format(function_name)
 
     def update_lib_code(self, code: str):
         # Update the library code with the given code string
@@ -629,7 +664,7 @@ class TLCUDASourceWrapper:
         lib_code = self.source + self.get_cuda_host_adapter_include() + init_func + host_func
         return lib_code
 
-    def get_stream_type(self) -> dict[str, str]:
+    def get_stream_type(self) -> dict[str, str] | None:
         return {"name": "stream=cudaStreamDefault", "type": "cudaStream_t"}
 
     @property
@@ -732,6 +767,10 @@ class TLHIPSourceWrapper(TLCUDASourceWrapper):
         init_funcs = PREDEF_INIT_FUNC.format(call_str)
         return init_funcs
 
+    def get_dynamic_smem_call(self, function_name: str) -> str:
+        # HIP has no per-device opt-in; init() checks the limit.
+        return ""
+
     def get_stream_type(self) -> dict[str, str]:
         return {"name": "stream=hipStreamDefault", "type": "hipStream_t"}
 
@@ -748,7 +787,7 @@ class TLCPUSourceWrapper:
         "int64": "int64_t",
         "uint64": "uint64_t",
         "float64": "double",
-        "bool": "bool",
+        "bool": "int8_t",
         "uchar": "uchar",
     }
 
@@ -913,6 +952,135 @@ class TLCPUSourceWrapper:
             raise ValueError("Cannot find primary function in the module.")
 
 
+class TLAscendSourceWrapper(TLCUDASourceWrapper):
+    """Wrapper for Ascend backend kernel source.
+
+    Ascend kernels use ``__global__ __vector__`` qualifiers and the triple-
+    chevron launch syntax ``<<<grid, smem, stream>>>`` (no block dim).
+    This wrapper reuses the CUDA wrapper infrastructure but overrides the
+    launch code generation and init/stream helpers for ACL runtime.
+    """
+
+    _TYPE_MAP = {
+        "float32": "float",
+        "float16": "half",
+        "bfloat16": "bfloat16_t",
+        "float8_e4m3": "fp8_e4_t",
+        "float8_e4m3fn": "fp8_e4_t",
+        "float8_e5m2": "fp8_e5_t",
+        "float8_e8m0fnu": "fp8_e8_t",
+        "float4_e2m1fn": "float4_e2m1x2_t",
+        "float64": "double",
+        "int64": "int64_t",
+        "int32": "int",
+        "uint32": "unsigned int",
+        "bool": "int8_t",
+        "int8": "int8_t",
+        "uint8": "uint8_t",
+        "int16": "int16_t",
+        "uint16": "uint16_t",
+    }
+
+    def __init__(
+        self,
+        scheduled_ir_module: IRModule,
+        source: str,
+        target: Target,
+        device_mod: IRModule | None = None,
+        host_mod: IRModule | None = None,
+        pass_configs: dict[str, Any] | None = None,
+    ):
+        super().__init__(scheduled_ir_module, source, target, device_mod, host_mod, pass_configs)
+
+    def get_declaration(self, declare_kernel_code: str) -> str:
+        # Ascend kernel declarations end with ')' before '{', no forward decl ';'
+        return declare_kernel_code.split("{")[0]
+
+    def create_dispatch_func(self, code, function_informations):
+        """Generate the host ``call()`` function with Ascend launch semantics.
+
+        Ascend uses ``<<<grid, smem, stream>>>`` (three arguments, no block
+        dim) and ACL error checking instead of CUDA equivalents.
+        """
+        dynamic_symbolic_set = self.get_dynamic_symbolic_set(self.prim_func)
+
+        function_args = []
+        for param in self.prim_func.params:
+            if param in self.prim_func.buffer_map:
+                buffer = self.prim_func.buffer_map[param]
+                function_args.append(
+                    {
+                        "name": buffer.data.name,
+                        "type": self._lookup_type(buffer.dtype) + "* __restrict__",
+                    }
+                )
+            elif isinstance(param, tvm.tirx.Var):
+                function_args.append({"name": param.name, "type": self._lookup_type(param.dtype)})
+            else:
+                raise ValueError(f"Parameter {param} is not in the buffer map of the primary function.")
+        for dyn_sym, dyn_sym_dtype in dynamic_symbolic_set:
+            if dyn_sym not in [arg["name"] for arg in function_args]:
+                function_args.append({"name": dyn_sym, "type": self._lookup_type(dyn_sym_dtype)})
+
+        stream_type = self.get_stream_type()
+        if stream_type is not None:
+            function_args.append(stream_type)
+
+        def_args = ", ".join([f"{arg['type']} {arg['name']}" for arg in function_args])
+
+        kernel_launch_code = """"""
+        for function_name, function_info in function_informations.items():
+            grid_info = function_info["grid_info"]
+            dynamic_smem_buf = function_info["dynamic_smem_buf"]
+            function_params = function_info["function_params"]
+
+            # Ascend kernel signature: __global__ __vector__ <ret> name(...)
+            # match_declare_kernel expects __global__ void, so find by name directly.
+            func_decl_pos = code.index(function_name + "(")
+            declaration = self.get_declaration(code[func_decl_pos:])
+            brace_pos = code.index("{", func_decl_pos)  # noqa: F841
+
+            smem_str = 0 if dynamic_smem_buf is None else dynamic_smem_buf
+
+            args_list = parse_function_call_args(declaration, function_args, function_params, {}, {})
+            assert len(function_params) == len(args_list), (
+                f"Function {function_name} has {len(function_params)} parameters, but {len(args_list)} arguments"
+            )
+            call_args = ", ".join(args_list)
+            # Ascend triple-chevron: <<<grid, smem, stream>>> (no block dim)
+            # Ascend bisheng expects grid as a single unsigned int, not dim3
+            grid_dim = f"({self._pythonic_expr(grid_info[0])} * {self._pythonic_expr(grid_info[1])} * {self._pythonic_expr(grid_info[2])})"
+            stream_arg = "stream" if stream_type else "nullptr"
+            kernel_launch_code += f"\t{function_name}<<<{grid_dim}, {smem_str}, {stream_arg}>>>({call_args});\n"
+            kernel_launch_code += f'\tTILELANG_CHECK_LAST_ERROR("{function_name}");\n'
+
+        host_func = PREDEF_HOST_FUNC.format(def_args, kernel_launch_code)
+        return host_func
+
+    def get_init_func(self):
+        # Ascend does not need cudaFuncSetAttribute for dynamic shared memory
+        init_funcs = PREDEF_INIT_FUNC.format("")
+        return init_funcs
+
+    def update_lib_code(self, code: str):
+        # Prepend Ascend common header so TILELANG_CHECK macros and dim3 are available
+        # for both kernel code and wrapper code
+        ascend_header = "#include <tl_templates/ascend/common.h>\n"
+        lib_code = super().update_lib_code(code)
+        # The parent class combines source + init_func + host_func.
+        # We need the header at the very beginning, so prepend it to the final result.
+        if ascend_header not in lib_code:
+            lib_code = ascend_header + lib_code
+        return lib_code
+
+    def get_stream_type(self) -> dict[str, str]:
+        # aclrtStream is typedef void* (defined in acl_base_rt.h:46)
+        # Use void* directly to avoid depending on ACL headers in the host wrapper.
+        # The Cython caller will pass the raw handle obtained from
+        # torch.npu.current_stream().npu_stream.
+        return {"name": "stream=nullptr", "type": "void*"}
+
+
 class TLMetalSourceWrapper:
     def __init__(
         self,
@@ -976,6 +1144,8 @@ class TLWrapper(BaseWrapper):
             wrapper_class = TLCUDASourceWrapper
         elif is_hip_target(self.target):
             wrapper_class = TLHIPSourceWrapper
+        elif is_ascend_target(self.target):
+            wrapper_class = TLAscendSourceWrapper
         elif is_cpu_target(self.target):
             wrapper_class = TLCPUSourceWrapper
         elif is_metal_target(self.target):

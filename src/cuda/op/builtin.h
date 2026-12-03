@@ -11,6 +11,9 @@
 namespace tvm {
 namespace tl {
 
+/*! \brief FP16/BF16/FP32 min.NaN.xorsign.abs with NaN propagation (SM86+). */
+TVM_DLL const Op &clamp_symmetric();
+
 namespace attr {
 
 // Warp-specialization annotations consumed only by CUDA lowering.
@@ -35,6 +38,8 @@ static constexpr const char *kHasTMA = "tl.has_tma";
 // because they are part of the Python PassContext interface.
 static constexpr const char *kDisableWarpSpecialized =
     "tl.disable_warp_specialized";
+static constexpr const char *kEnableAutoWarpSpecialization =
+    "tl.enable_auto_warp_specialization";
 static constexpr const char *kDisableTMALower = "tl.disable_tma_lower";
 static constexpr const char *kPtxasRegisterUsageLevel =
     "tl.ptxas_register_usage_level";
@@ -88,13 +93,20 @@ TVM_DLL const Op &ieee_fsqrt();
 TVM_DLL const Op &ieee_frsqrt();
 // ieee_fdiv(x, y, rounding_mode) - IEEE-compliant division
 TVM_DLL const Op &ieee_fdiv();
+
+// Round-to-nearest arithmetic with guaranteed instruction selection.
+// Unlike the ieee_* ops these are vectorizable: the backend may lower them
+// to packed x2 instructions (tl::mul2 / tl::fma2) when profitable.
+//
+// fma(x, y, z) - fused multiply-add; the fusion (single rounding) is
+// guaranteed regardless of compiler contraction settings.
+TVM_DLL const Op &fma();
+// fmul(x, y) - multiply with an explicit boundary that is never contracted
+// into a neighbouring FMA.
+TVM_DLL const Op &fmul();
+
 TVM_DLL const Op &max2_nan();
 TVM_DLL const Op &min2_nan();
-
-// random op
-TVM_DLL const Op &rng_init();
-TVM_DLL const Op &rng_rand();
-TVM_DLL const Op &rng_rand_float();
 
 /*!
  * \brief Return the sentinel dtype used for CUDA tensor-map parameters.
@@ -129,6 +141,30 @@ TVM_DLL const Op &create_tma_im2col_descriptor();
  *
  */
 TVM_DLL const Op &prefetch_tma_descriptor();
+
+/*!
+ * \brief Prefetch a global/local memory cache line into L1.
+ *
+ * prefetch_l1(addr, is_global)
+ *
+ */
+TVM_DLL const Op &prefetch_l1();
+
+/*!
+ * \brief Prefetch a memory cache line into uniform L1.
+ *
+ * prefetchu_l1(addr)
+ *
+ */
+TVM_DLL const Op &prefetchu_l1();
+
+/*!
+ * \brief Prefetch a global/local memory cache line into L2.
+ *
+ * prefetch_l2(addr, eviction_priority, is_global)
+ *
+ */
+TVM_DLL const Op &prefetch_l2();
 
 /*!
  * \brief tvm intrinsics for loading data from global tensor descriptor to
@@ -623,20 +659,6 @@ TVM_DLL const Op &tcgen05_after_thread_sync();
  */
 
 TVM_DLL const Op &increase_descriptor_offset();
-
-/*!
- * \brief tilelang intrinsic for assert on device.
- *
- *  This op is used to represent an assert on device
- */
-TVM_DLL const Op &device_assert();
-
-/*!
- * \brief tilelang intrinsic for assert on device with additional message.
- *
- *  This op is used to represent an assert on device with additional message.
- */
-TVM_DLL const Op &device_assert_with_msg();
 
 /*!
  * \brief tilelang intrinsic for CUDA find-first-set bit (__ffs / __ffsll).

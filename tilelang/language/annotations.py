@@ -4,9 +4,9 @@ from collections.abc import Callable
 
 from tilelang.layout import Fragment, Layout, PartialFragment
 from tilelang.utils.language import is_fragment, is_reducer
+from tvm.tirx import FloatImm, IntImm, tvm_tuple
 from tvm.tirx.script.parser import attr
 from tvm.tirx.script.builder.ir import sblock_attr
-from tvm.tirx import FloatImm, tvm_tuple
 
 __all__ = [
     "WSID",
@@ -15,7 +15,9 @@ __all__ = [
     "annotate_safe_value",
     "annotate_l2_hit_ratio",
     "annotate_restrict_buffers",
+    "annotate_host_mapped_buffers",
     "annotate_min_blocks_per_sm",
+    "annotate_ws_pipeline_depth",
     "annotate_ws_schedule",
     "ws_op",
 ]
@@ -41,8 +43,7 @@ def use_swizzle(panel_size: int, order: str = "row", enable: bool = True):
     return attr(None, "threadblock_swizzle_pattern", tvm_tuple(device_func, panel_size))
 
 
-def annotate_layout(layout_map: dict):
-    """Annotate the layout of the buffer."""
+def _normalize_layout_map(layout_map: dict):
     _layout_map = {}
     for buffer, layout in layout_map.items():
         if is_reducer(buffer):
@@ -56,13 +57,18 @@ def annotate_layout(layout_map: dict):
         elif is_fragment(buffer):
             assert isinstance(layout, Fragment), f"for Fragment {buffer}, layout must be a Fragment, but got {type(layout)}"
         if isinstance(layout, Layout):
-            _layout_map[buffer.data] = layout
+            _layout_map[buffer] = layout
         elif isinstance(layout, Callable):
-            _layout_map[buffer.data] = Layout(buffer.shape, layout)
+            _layout_map[buffer] = Layout(buffer.shape, layout)
         else:
             raise ValueError(f"Invalid layout: {layout}")
 
-    return sblock_attr({"layout_map": _layout_map})
+    return _layout_map
+
+
+def annotate_layout(layout_map: dict):
+    """Annotate the layout of the buffer."""
+    return sblock_attr({"layout_map": {buffer.data: layout for buffer, layout in _normalize_layout_map(layout_map).items()}})
 
 
 def annotate_safe_value(safe_value_map: dict):
@@ -104,6 +110,47 @@ def annotate_min_blocks_per_sm(n: int):
     return attr(None, "tl.min_blocks_per_sm", n)
 
 
+def annotate_host_mapped_buffers(*buffers):
+    """Declare tensor parameters backed by device-accessible mapped host memory.
+
+    Example::
+
+        @T.prim_func
+        def kernel(src: T.Tensor((N,), T.float32), dst: T.Tensor((N,), T.float32)):
+            T.annotate_host_mapped_buffers(dst)
+            with T.Kernel(T.ceildiv(N, 128), threads=128) as block:
+                ...
+
+    Supported by the CUDA and Ascend Cython and TVM-FFI launchers. Annotated
+    buffers must be supplied explicitly as CPU tensors with registered/mapped
+    storage. On Ascend, ``pin_memory=True`` additionally requires host mapping,
+    e.g. ``PYTORCH_NPU_ALLOC_CONF=pinned_mem_register:True`` before torch_npu
+    initialization, or explicit registration with the runtime.
+    Other tensor checks remain enabled. This annotation does not allocate,
+    register, copy, or synchronize memory. The caller must keep the storage
+    and mapping alive until device work completes, and throughout graph replay,
+    and synchronize before accessing or reusing that storage on the CPU.
+
+    The contract applies to the whole function, even when this declaration is
+    inside a kernel block. Repeated declarations are merged.
+    """
+    from tvm.tirx import Buffer
+    from tilelang.language.eager.builder import Builder
+    from tilelang.jit.exceptions import JITNoBuilderError
+
+    builder = Builder.current()
+    if builder is None:
+        raise JITNoBuilderError("T.annotate_host_mapped_buffers() requires @T.prim_func or @tilelang.jit")
+    if builder.eager_jit == "phase1":
+        return
+    for buf in buffers:
+        if not isinstance(buf, Buffer):
+            raise TypeError(f"annotate_host_mapped_buffers expects Buffer arguments, got {type(buf)}")
+        if buf.scope() != "global":
+            raise ValueError("Host-mapped parameters must be global buffers")
+        builder.host_mapped_buffers.append(buf)
+
+
 def annotate_restrict_buffers(*buffers):
     """Mark the given buffer parameters as non-restrict.
 
@@ -132,17 +179,32 @@ def annotate_restrict_buffers(*buffers):
     return sblock_attr({"tl.non_restrict_params": data_vars})
 
 
+def annotate_ws_pipeline_depth(depth_map: dict):
+    """Declare the depth of the pipelines the automatic scheduler hosts at
+    the ENCLOSING scope for the given buffers, asserting each recurrence
+    resets per version — otherwise the depth derives from the loop's
+    ``num_stages``, and accumulators pin single-buffered.
+
+    ``depth_map`` maps each buffer to its pipeline depth at this scope.
+    """
+    _map = {}
+    for buffer, depth in depth_map.items():
+        assert isinstance(depth, int) and depth >= 1, f"pipeline depth must be a positive int, got {depth!r}"
+        _map[buffer.data] = IntImm("int32", depth)
+    return attr(_map, "tl.ws_pipeline_depth", 0)
+
+
 def annotate_ws_schedule(schedule):
     """Attach a warp-specialization schedule to the kernel.
 
-    ``schedule`` is a typed :class:`~tilelang.language.ws_schedule.WSSchedule`
+    ``schedule`` is a typed :class:`~tilelang.language.warp_specialize.WSSchedule`
     object describing how to transform the straight-line kernel into a
     warp-specialized one: warp roles, pipelines (full/empty barrier pairs
     protecting multi-versioned buffers), and per-role instruction sequences
     per loop scope. It is materialized by the ``MaterializeWSSchedule`` pass;
     see ``examples/aws/gemm.py`` for a complete example.
     """
-    from tilelang.language.ws_schedule import WSSchedule
+    from tilelang.language.warp_specialize import WSSchedule
 
     assert isinstance(schedule, WSSchedule), f"annotate_ws_schedule expects a T.WSSchedule object, got {type(schedule)}"
     return sblock_attr({"tl.ws_schedule": schedule})

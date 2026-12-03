@@ -17,6 +17,8 @@ dictionary when you need options such as GPU architecture or CPU model. The most
 | `cutedsl` | NVIDIA CUTLASS/CuTe DSL backend. Requires `nvidia-cutlass-dsl`. |
 | `hip` | AMD GPUs via ROCm. Use a config dict for options such as `{"kind": "hip", "mcpu": "gfx90a"}`. |
 | `metal` | Apple Silicon GPUs (arm64 Macs). |
+| `ascend` | Huawei Ascend NPUs. |
+| `pto` | Huawei Ascend PTO DSL backend. |
 | `llvm` | CPU execution. Use a config dict for options such as `{"kind": "llvm", "mtriple": "x86_64-linux-gnu"}`. |
 | `webgpu` | Browser / WebGPU runtimes. |
 | `c` | Emit plain C source for inspection or custom toolchains. |
@@ -26,6 +28,8 @@ To add options, pass a target config dictionary. For example:
 ```python
 target = {"kind": "cuda", "arch": "sm_90"}
 kernel = tilelang.compile(func, target=target, execution_backend="cython")
+
+
 # or
 @tilelang.jit(target=target)
 def compiled_kernel(*args):
@@ -38,10 +42,10 @@ Most TileLang APIs that accept a target, such as `tilelang.compile`, `tilelang.j
 same input forms:
 
 ```python
-target = "auto"                                      # detect CUDA, HIP, or Metal
-target = "cuda"                                      # bare TVM target kind
-target = {"kind": "cuda", "arch": "sm_90"}           # target config dict
-target = tvm.target.Target({"kind": "cuda"})         # already-built TVM Target
+target = "auto"  # detect CUDA, HIP, or Metal
+target = "cuda"  # bare TVM target kind
+target = {"kind": "cuda", "arch": "sm_90"}  # target config dict
+target = tvm.target.Target({"kind": "cuda"})  # already-built TVM Target
 ```
 
 Use the bare string form for simple cases. Use a config dictionary when you need target attributes such as CUDA

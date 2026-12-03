@@ -45,38 +45,6 @@ using namespace ffi;
 
 namespace reduce {
 
-inline Array<PrimExpr> InputPlaceholders(size_t n) {
-  Array<PrimExpr> result;
-  result.reserve(n);
-  for (size_t i = 0; i < n; ++i) {
-    result.push_back(InputPlaceholder(i));
-  }
-  return result;
-}
-
-inline Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
-  PrimExpr src_rep_extent = src_layout->ReplicateExtent();
-  PrimExpr indice_rep_extent = src_layout->InputShape()[dim];
-  PrimExpr reducer_rep_extent = indice_rep_extent * src_rep_extent;
-
-  auto fwd = InputPlaceholders(src_layout->InputDim() - 1);
-  fwd.insert(fwd.begin() + dim,
-             FloorMod(ReplicationPlaceholder(), indice_rep_extent));
-
-  auto thd = src_layout->ForwardThread(
-      fwd, FloorDiv(ReplicationPlaceholder(), indice_rep_extent));
-
-  auto reducer_shape = src_layout->InputShape();
-  reducer_shape.erase(reducer_shape.begin() + dim);
-  if (reducer_shape.empty()) {
-    reducer_shape.push_back(1);
-  }
-
-  return Fragment(reducer_shape, {}, thd, reducer_rep_extent, std::nullopt)
-      ->CondenseReplicateVar()
-      ->BindThreadRange(src_layout->ThreadRange());
-}
-
 /*!
  * \brief Resolve the participating thread range of a scalar AllReduce.
  *
@@ -101,13 +69,13 @@ inline Range ResolveAllReduceThreadRange(const Fragment &red_layout,
       << "tl.reduce: reduce layout replicate extent must be positive";
 
   arith::Analyzer analyzer;
-  for (size_t i = 0; i < red_layout->InputShape().size(); ++i) {
-    Var placeholder = InputPlaceholder(i);
+  for (size_t i = 0; i < red_layout->InputDim(); ++i) {
+    Var placeholder = red_layout->InputVar(i);
     analyzer.Bind(placeholder,
                   Range::FromMinExtent(make_zero(placeholder.dtype()),
                                        red_layout->InputShape()[i]));
   }
-  Var replicate_var = ReplicationPlaceholder();
+  Var replicate_var = red_layout->ReplicateVar();
   analyzer.Bind(replicate_var,
                 Range::FromMinExtent(make_zero(replicate_var.dtype()),
                                      red_layout->ReplicateExtent()));
@@ -202,6 +170,16 @@ inline void CheckAllReduceWidth(int reducing_threads, int scale,
       << "(threads / scale) to be a positive power of two, got "
       << logical_width << " (threads=" << reducing_threads
       << ", scale=" << scale << ")";
+  // The butterfly pairs thread t with t ^ (scale * k).  That only moves the
+  // reduce coordinate when the non-reduced part of the thread index occupies
+  // the bits below `scale`, i.e. when `scale` is itself a power of two.
+  // Otherwise the pairs straddle reduce groups (and replicas) and the result
+  // is silently wrong or reads outside the workspace.
+  ICHECK(tirx::is_const_power_of_two_integer(Integer(scale), &shift))
+      << op_name << ": XOR-butterfly AllReduce requires scale (the thread "
+      << "stride between consecutive reduce participants) to be a power of "
+      << "two, got " << scale << " (threads=" << reducing_threads
+      << "). Pad the non-reduced fragment extent to a power of two.";
 }
 
 inline PrimExpr MakeInitValue(const ReduceOpNode &op, int vsize = 1) {
@@ -633,6 +611,11 @@ inline PrimExpr MakeUpdate(const ReduceOpNode &op, PrimExpr dst_val,
 } // namespace reduce
 
 template <typename Impl> struct ReduceLowerer {
+  static void CheckAllReduceWidth(int reducing_threads, int scale,
+                                  const char *op_name, Target) {
+    reduce::CheckAllReduceWidth(reducing_threads, scale, op_name);
+  }
+
   static Stmt LowerLocal(const ReduceOpNode &op, const Buffer &src_buffer,
                          const Buffer &dst_buffer,
                          const LowerArgs &lower_args) {
@@ -763,7 +746,11 @@ template <typename Impl> struct ReduceLowerer {
       auto dst_buffer = get_buffer(op.dst);
       auto src_layout = lower_args.layout_map[op.src].as<Fragment>().value();
       auto dst_layout = lower_args.layout_map[op.dst].as<Fragment>().value();
-      auto red_layout = reduce::ComputeReducerLayout(src_layout, op.dim);
+      auto red_layout = ComputeReducerLayout(src_layout, op.dim);
+      // Lower in the canonical reduced shape while preserving the destination's
+      // physical register indices, replication, and participating thread range.
+      dst_layout = Downcast<Fragment>(
+          dst_layout->Reshape(red_layout->InputShape(), analyzer));
       auto src_dim = src_layout->InputDim();
       auto dst_dim = dst_layout->InputDim();
 
@@ -1005,11 +992,45 @@ template <typename Impl> struct ReduceLowerer {
 
         for (const auto &thread_step : reduce_plan.thread_steps) {
           int reducing_threads = thread_step.ReducingThreads();
-          reduce::CheckAllReduceWidth(reducing_threads, thread_step.scale,
-                                      "tl.reduce");
+          Impl::CheckAllReduceWidth(reducing_threads, thread_step.scale,
+                                    "tl.reduce", lower_args.target);
           int block_threads =
               static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
           auto thread_offset = lower_args.thread_bounds->min;
+          // The batched all-reduce has to carry the same resolved thread range
+          // as the scalar arm below. When the reducing threads are a partial
+          // range that does not start at thread 0, using the block's bounds
+          // here both mis-indexes the offset and sizes the named barrier for
+          // threads that do not participate, so their untouched registers get
+          // folded into the reduction.
+          PrimExpr all_threads = lower_args.thread_bounds->extent;
+          if (reducing_threads > 32 &&
+              TargetSupportsNamedBarrier(lower_args.target)) {
+            Range thread_range = reduce::ResolveAllReduceThreadRange(
+                red_layout, lower_args.thread_bounds, lower_args.target);
+            thread_offset = thread_range->min;
+            all_threads = thread_range->extent;
+          }
+
+          // The batched all-reduce phases are emitted below as plain
+          // statements, outside the PartitionLoop that guards the local
+          // reduction. Its workspace is indexed with threadIdx.x -
+          // thread_offset, so a thread below the resolved range would address
+          // memory before the workspace (named barrier participation count does
+          // not filter the executing threads). Guard every run_batch call with
+          // the same resolved range.
+          auto guarded_allreduce = [&](const Array<PrimExpr> &args) -> Stmt {
+            Stmt call = Evaluate(
+                Call(DataType::Handle(), builtin::call_extern(), args));
+            PrimExpr tid = lower_args.thread_index;
+            PrimExpr in_range =
+                (tid >= thread_offset) && (tid < thread_offset + all_threads);
+            in_range = analyzer->Simplify(in_range);
+            if (analyzer->CanProve(in_range)) {
+              return call;
+            }
+            return IfThenElse(in_range, call);
+          };
 
           int vsize = Impl::GetPreferredVectorizedSize(op, lower_args.target);
           bool can_batch_pack =
@@ -1021,14 +1042,14 @@ template <typename Impl> struct ReduceLowerer {
                   .value();
           std::string allreduce = Impl::MakeBatchAllReduce(
               reducer, reducing_threads, thread_step.scale, thread_offset,
-              lower_args.thread_bounds->extent, eff_batch, block_threads,
-              lower_args.target);
+              all_threads, eff_batch, block_threads, lower_args.target);
 
           DataType ws_dtype = can_batch_pack
                                   ? clear_buffer->dtype.with_lanes(vsize)
                                   : clear_buffer->dtype;
           PrimExpr workspace;
-          bool need_workspace = reducing_threads > 32;
+          bool need_workspace = Impl::AllReduceNeedsWorkspace(
+              reducing_threads, thread_step.scale, lower_args.target);
           if (need_workspace) {
             int ws_size = block_threads * eff_batch;
             workspace = lower_args.add_workspace(ws_size, ws_dtype);
@@ -1093,8 +1114,7 @@ template <typename Impl> struct ReduceLowerer {
               if (need_workspace) {
                 args.push_back(workspace);
               }
-              phases.push_back(Evaluate(
-                  Call(DataType::Handle(), builtin::call_extern(), args)));
+              phases.push_back(guarded_allreduce(args));
 
               Var unpack_j("unpack_j");
               PrimExpr ubase = Integer(flat_offset);
@@ -1138,8 +1158,7 @@ template <typename Impl> struct ReduceLowerer {
               if (need_workspace) {
                 args.push_back(workspace);
               }
-              phases.push_back(Evaluate(
-                  Call(DataType::Handle(), builtin::call_extern(), args)));
+              phases.push_back(guarded_allreduce(args));
             }
           }
         }
@@ -1198,8 +1217,8 @@ template <typename Impl> struct ReduceLowerer {
 
       for (const auto &thread_step : reduce_plan.thread_steps) {
         int reducing_threads = thread_step.ReducingThreads();
-        reduce::CheckAllReduceWidth(reducing_threads, thread_step.scale,
-                                    "tl.reduce");
+        Impl::CheckAllReduceWidth(reducing_threads, thread_step.scale,
+                                  "tl.reduce", lower_args.target);
         auto thread_offset = lower_args.thread_bounds->min;
         PrimExpr all_threads = lower_args.thread_bounds->extent;
         if (reducing_threads > 32 &&
@@ -1214,7 +1233,8 @@ template <typename Impl> struct ReduceLowerer {
             thread_step.scale, thread_offset, all_threads, lower_args.target);
         Array<PrimExpr> thread_reduce_args = {
             StringImm(allreduce), BufferLoad(clear_buffer, red_indices)};
-        if (reducing_threads > 32) {
+        if (Impl::AllReduceNeedsWorkspace(reducing_threads, thread_step.scale,
+                                          lower_args.target)) {
           int workspace_size =
               static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
           PrimExpr workspace =

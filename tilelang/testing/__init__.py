@@ -1,5 +1,6 @@
 import sys
 import inspect
+import contextlib
 import pytest
 import random
 import torch
@@ -7,8 +8,9 @@ import numpy as np
 from tilelang.contrib import nvcc
 from tilelang.backend.target import determine_target
 from tilelang.cuda.target import target_is_cuda
+from tilelang.env import CacheState
 from tilelang.rocm.target import target_is_cdna, target_is_gfx950
-from tvm.testing.utils import requires_cuda, requires_package, requires_llvm, requires_metal, requires_rocm, _compose
+from tvm.testing.utils import Feature, requires_cuda, requires_package, requires_llvm, requires_metal, requires_rocm, _compose
 
 from tilelang.utils.tensor import torch_assert_close as torch_assert_close
 from .perf_regression import process_func, regression
@@ -23,10 +25,40 @@ __all__ = [
     "requires_cuda_or_cdna",
     "requires_gfx950",
     "main",
+    "ascend_backend_compiled",
+    "requires_ascend",
+    "requires_cutedsl",
     "requires_cuda_compute_version",
+    "without_kernel_cache",
+    "default_target_is_cutedsl",
     "process_func",
     "regression",
 ] + [f"requires_cuda_compute_version_{op}" for op in ("ge", "gt", "le", "lt", "eq")]
+
+
+@contextlib.contextmanager
+def without_kernel_cache():
+    """Disable the `CacheState` kernel cache for the enclosed block.
+
+    Use it when a test calls `tilelang.compile()` (or `JITImpl.compile()`) and
+    asserts on work that only the compile path performs: the lowered artifact
+    (`Kernel.artifact`) or compile-time diagnostics. A kernel served from the
+    cache carries neither, so such a test passes only on a cold cache unless it
+    opts out.
+
+    The `@tilelang.jit` wrapper keeps its own kernel cache and consults it
+    before `JITImpl.compile()` runs, so repeated jit calls are not covered
+    here. A cache state the caller had already disabled is restored on exit.
+    """
+    enabled = CacheState.is_enabled()
+    CacheState.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            CacheState.enable()
+        else:
+            CacheState.disable()
 
 
 def _check_is_gfx950() -> bool:
@@ -51,6 +83,85 @@ def _check_is_cuda_or_cdna() -> bool:
         return target_is_cuda(target) or target_is_cdna(target)
     except (ValueError, RuntimeError):
         return False
+
+
+def default_target_is_cutedsl() -> bool:
+    """Whether TILELANG_DEFAULT_TARGET selects the CuTeDSL backend for unqualified compiles."""
+    from tilelang.env import env
+
+    target = env.get_default_target()
+    kind = target.get("kind") if isinstance(target, dict) else target
+    return str(kind).strip().lower() == "cutedsl"
+
+
+def ascend_backend_compiled() -> bool:
+    """Whether this build includes the Ascend backend (USE_ASCEND).
+
+    The Ascend sources are gated behind USE_ASCEND, so a CUDA-only build has no
+    Ascend tile ops and no Ascend pass-config options. The pass-config key is the
+    cheapest reliable probe: it is registered from src/ascend.
+    """
+    try:
+        import tvm
+
+        from tilelang.transform import PassConfigKey
+
+        with tvm.transform.PassContext(config={PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True}):
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _ascend_device_available() -> bool:
+    """Whether an Ascend NPU is usable on this machine."""
+    try:
+        from tilelang.ascend.target import check_ascend_availability
+
+        return check_ascend_availability()
+    except Exception:
+        return False
+
+
+# Registered on the same open registry as requires_cuda/requires_rocm: the
+# Feature constructor publishes itself into Feature._all_features, which is what
+# gives the `ascend` pytest marker, the compile/run split, and `-m ascend`.
+#
+# target_kind_enabled is deliberately unset. For CUDA/Metal/ROCm it gates on
+# TVM_TEST_TARGETS, whose default list has no ascend entry, so setting it would
+# skip every Ascend test unless that variable named ascend. target_kind_hardware
+# is unset too: it would call tvm.device("ascend").exist, and ascend is a
+# TileLang target kind, not a registered TVM runtime ("Unknown optional runtime
+# ascend"). Device availability is checked through torch_npu instead.
+requires_ascend = Feature(
+    "ascend",
+    "Ascend",
+    compile_time_check=ascend_backend_compiled,
+    run_time_check=_ascend_device_available,
+)
+
+
+def _cutedsl_compile_available() -> bool | str:
+    """Whether this build and Python environment can lower/compile CuTeDSL targets."""
+    import tvm
+
+    if tvm.ffi.get_global_func("target.build.tilelang_cutedsl_without_compile", allow_missing=True) is None:
+        return "TileLang CuTeDSL backend is not enabled in this build"
+    try:
+        from tilelang.jit.adapter.cutedsl.checks import check_cutedsl_available
+
+        check_cutedsl_available()
+        return True
+    except (ImportError, ModuleNotFoundError, RuntimeError, AssertionError) as err:
+        return f"CuTeDSL is not available: {err}"
+
+
+requires_cutedsl = Feature(
+    "cutedsl",
+    "CuTeDSL",
+    compile_time_check=_cutedsl_compile_available,
+    parent_features="cuda",
+)
 
 
 def requires_cdna(func):

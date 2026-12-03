@@ -1,7 +1,7 @@
 # Builds the tilelang wheels ninetyfive installs (free-threaded CPython 3.14t) for
 # x86_64 and aarch64, and attaches them to the release. PyPI only has abi3
 # wheels, which 3.14t cannot load, and 0.1.15 dropped the sdist, so ninetyfive's
-# image otherwise compiles tilelang and its vendored TVM from the 0.1.14 sdist
+# image otherwise compiles tilelang and its vendored TVM from source
 # on every build. Uses upstream's [tool.cibuildwheel] config (CUDA 13.0 + ROCm
 # fat wheel, as upstream's dist.yml releases), only selecting cp314t.
 
@@ -25,7 +25,7 @@ env:
   RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
   IMPORT_NAME: tilelang
   DIST_NAME: tilelang
-  CHECK_DEPS: "torch==2.10.0 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple"
+  CHECK_DEPS: "torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple"
 
 defaults:
   run:
@@ -62,7 +62,7 @@ jobs:
           CIBW_BUILD: cp314t-manylinux_*
           # Read by the before-all script that installs the CUDA toolkit.
           CUDA_VERSION: "13.0"
-          # Version 0.1.14, as on PyPI, without a +cu130.git... local label.
+          # The version as on PyPI, without a +cu130.git... local label.
           NO_VERSION_LABEL: "ON"
           # Tested below with ninetyfive's PYTHON_GIL=0 instead of upstream's suite.
           CIBW_TEST_SKIP: "*"
