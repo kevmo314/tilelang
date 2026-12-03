@@ -1,4 +1,7 @@
 # cython: language_level=3
+# cython: freethreading_compatible=True
+# No module-level state; a wrapper is configured once before it is shared, and
+# `forward` only reads its attributes, so this module can run without the GIL.
 
 import torch
 cimport cython
