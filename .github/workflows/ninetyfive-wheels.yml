@@ -39,8 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 22.04 runners, as ninetyfive's DeepGEMM and flash-attention wheels.
-        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        # x86_64 on lupine, aarch64 on 22.04. The wheels build in cibuildwheel's
+        # manylinux containers, so their glibc baseline is the container's.
+        os: [lupine, ubuntu-22.04-arm]
     steps:
       - name: Checkout
         uses: actions/checkout@v6
