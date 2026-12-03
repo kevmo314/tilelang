@@ -245,6 +245,44 @@ def test_lazy_jit_call_form_cache_checks_hashability_before_equality(monkeypatch
         make_kernel(UnhashableInt(1))
 
 
+def test_lazy_jit_call_form_cache_lookup_is_not_redirected_by_a_newer_call(monkeypatch):
+    """A lookup overtaken by another call still returns the kernel for its own arguments."""
+
+    class Config:
+        def __init__(self, value, on_compare=None):
+            self.value = value
+            self.on_compare = on_compare
+
+        def __hash__(self):
+            return hash(self.value)
+
+        def __eq__(self, other):
+            # Stands in for another thread that calls the factory while this
+            # lookup is comparing its arguments with the most recent call.
+            on_compare, self.on_compare = self.on_compare, None
+            if on_compare is not None:
+                on_compare()
+            return isinstance(other, Config) and self.value == other.value
+
+    @tilelang.jit
+    def make_kernel(config):
+        value = config.value
+
+        @T.prim_func
+        def kernel():
+            T.evaluate(value)
+
+        return kernel
+
+    # Skip backend compilation to keep this test portable.
+    monkeypatch.setattr(make_kernel, "compile", make_kernel.get_tir)
+    assert make_kernel(Config(1)).body.value.value == 1
+
+    overtaken = Config(1, on_compare=lambda: make_kernel(Config(2)))
+    assert make_kernel(overtaken).body.value.value == 1
+    assert make_kernel(Config(2)).body.value.value == 2
+
+
 @dataclass(frozen=True)
 class _HashableConfig:
     value: int
@@ -525,6 +563,37 @@ def test_eager_jit_fast_path_no_tensor_args_and_default_tensors(monkeypatch):
 
     other = torch.empty(4, 8)
     assert default_tensor_eager(other) == ((4, 8), other)
+
+
+def test_eager_jit_resolved_mode_is_usable_by_a_concurrent_first_call(monkeypatch):
+    """A call that sees the mode already resolved by another call can build its template."""
+
+    @tilelang.jit
+    def copy_eager(A, B, block: int = 64):
+        M, N = T.const("M N")
+        A: T.Tensor[[M, N], T.float32]
+        B: T.Tensor[[M, N], T.float32]
+        with T.Kernel(T.ceildiv(M, block), T.ceildiv(N, block), threads=128) as (pid_m, pid_n):
+            T.copy(A[pid_m * block, pid_n * block], B[pid_m * block, pid_n * block])
+
+    monkeypatch.setattr(copy_eager, "compile", lambda *a, **kw: lambda x, y: (x.shape, y.shape))
+    a = torch.empty(8, 8)
+    b = torch.empty(8, 8)
+
+    set_mode = copy_eager.func.set_mode
+    nested_results = []
+
+    def set_mode_while_another_call_arrives(mode):
+        # Stands in for a second thread whose first call lands while the first
+        # thread is publishing the mode it inferred.
+        if not nested_results:
+            nested_results.append(None)
+            nested_results[0] = copy_eager(a, b)
+        set_mode(mode)
+
+    monkeypatch.setattr(copy_eager.func, "set_mode", set_mode_while_another_call_arrives)
+    assert copy_eager(a, b) == (a.shape, b.shape)
+    assert nested_results == [(a.shape, b.shape)]
 
 
 def test_eager_jit_fast_path_checks_hashability_and_retains_no_tensors(monkeypatch):

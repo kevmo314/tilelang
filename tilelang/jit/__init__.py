@@ -58,36 +58,29 @@ class _CallFormCache:
     """Memoize lazy no-tensor kernel factories by raw Python call form."""
 
     entries: dict[_CallFormKey, Kernel] = field(default_factory=dict)
-    last_args: tuple[Any, ...] | None = None
-    last_kwargs: dict[str, Any] | None = None
-    last_kernel: Kernel | object = _CALL_FORM_CACHE_MISS
+    # The most recent call as one (args, kwargs, kernel) tuple. Replacing the
+    # whole tuple keeps a concurrent lookup from pairing the arguments of one
+    # call with the kernel of another.
+    last: tuple[tuple[Any, ...], dict[str, Any], Kernel] | None = None
 
     def clear(self) -> None:
         self.entries.clear()
-        self.last_args = None
-        self.last_kwargs = None
-        self.last_kernel = _CALL_FORM_CACHE_MISS
+        self.last = None
 
     def __len__(self) -> int:
         return len(self.entries)
 
-    def _matches_last(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
-        if self.last_args is None or self.last_kwargs is None:
-            return False
-        return args == self.last_args and kwargs == self.last_kwargs
-
     def _remember(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
         args, kwargs_items = call_form_key
-        self.last_args = args
-        self.last_kwargs = dict(kwargs_items)
-        self.last_kernel = kernel
+        self.last = (args, dict(kwargs_items), kernel)
 
     def lookup(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Kernel | object, _CallFormKey | None]:
         # Validate even on a last-call hit: an unhashable value can compare equal
         # to a previously cached hashable argument.
         call_form_key = _make_jit_key((args, tuple(kwargs.items())))
-        if self._matches_last(args, kwargs):
-            return self.last_kernel, None
+        last = self.last
+        if last is not None and args == last[0] and kwargs == last[1]:
+            return last[2], None
 
         kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
         if kernel is not _CALL_FORM_CACHE_MISS:
@@ -615,9 +608,16 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         is_lazy_style = self.func._is_lazy_style(*args, **kwargs)
         return "lazy" if is_lazy_style else "eager"
 
+    def _set_inferred_mode(self, mode: Literal["lazy", "eager"]) -> None:
+        # Publish the mode on the function before on the wrapper: another thread
+        # that sees the wrapper's mode resolved skips inference and goes on to
+        # build a template, which needs the function's mode.
+        self.func.set_mode(mode)
+        self.mode = mode
+
     def initialize_jit_mode(self, *args: _P.args, **kwargs: _P.kwargs) -> Literal["lazy", "eager"]:
         if self.mode == "auto":
-            self.mode = self._infer_jit_mode(*args, **kwargs)
+            self._set_inferred_mode(self._infer_jit_mode(*args, **kwargs))
         self.func.set_mode(self.mode)
         if self.mode == "eager" and self.out_idx is not None:
             raise ValueError("out_idx is only supported in lazy mode. In eager mode, use T.empty() to declare output tensors instead.")
@@ -761,8 +761,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
 
         # infer mode early, before argument resolution needs it
         if self.mode == "auto":
-            self.mode = self._infer_jit_mode(*args, **kwargs)
-            self.func.set_mode(self.mode)
+            self._set_inferred_mode(self._infer_jit_mode(*args, **kwargs))
 
         call_form_key = None
         if self.is_lazy_mode() and self._can_use_call_form_cache(has_tune_params):
