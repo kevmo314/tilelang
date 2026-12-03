@@ -35,6 +35,33 @@ def resolve_pass_profile_threshold_ms(pass_configs: Mapping[object, object], key
     return env_threshold_ms()
 
 
+def parse_int_level(value: object, name: str, *, minimum: int = 0) -> int:
+    """Parse an integer level from a pass-config or environment value.
+
+    Booleans map to 0/1 and the usual true/false spellings plus numeric strings
+    are accepted, so pass configs and environment variables share one parser.
+    ``name`` labels error messages; values below ``minimum`` are rejected.
+    """
+    if isinstance(value, bool):
+        level = int(value)
+    elif isinstance(value, int):
+        level = value
+    else:
+        text = str(value).strip().lower()
+        if text in ("true", "yes", "on"):
+            level = 1
+        elif text in ("false", "no", "off"):
+            level = 0
+        else:
+            try:
+                level = int(text)
+            except ValueError:
+                raise ValueError(f"{name} expects an integer level, got {value!r}") from None
+    if level < minimum:
+        raise ValueError(f"{name} expects a level >= {minimum}, got {level}")
+    return level
+
+
 # SETUP ENVIRONMENT VARIABLES
 CUTLASS_NOT_FOUND_MESSAGE = "CUTLASS is not installed or found in the expected path"
 ", which may lead to compilation bugs when utilize tilelang backend."
@@ -147,16 +174,26 @@ def _find_cuda_home() -> str:
         # Guess #2
         nvcc_path = shutil.which("nvcc")
         if nvcc_path is not None:
-            # Standard CUDA pattern
-            if "cuda" in nvcc_path.lower():
-                cuda_home = os.path.dirname(os.path.dirname(nvcc_path))
-            # NVIDIA HPC SDK pattern
-            elif "hpc_sdk" in nvcc_path.lower():
-                # Navigate to the root directory of nvhpc
-                cuda_home = os.path.dirname(os.path.dirname(os.path.dirname(nvcc_path)))
-            # Generic fallback for non-standard or symlinked installs
+
+            def cuda_home_from_nvcc(path: str) -> str:
+                # NVIDIA HPC SDK keeps nvcc an extra level down (e.g.
+                # .../hpc_sdk/Linux_x86_64/25.7/compilers/bin/nvcc), so step up
+                # three levels to reach the SDK root. Its bundled toolkit
+                # (.../25.7/cuda/12.9/bin/nvcc) instead follows the standard
+                # <cuda_home>/bin/nvcc layout, hence the "cuda" exclusion.
+                if "hpc_sdk" in path.lower() and "cuda" not in path.lower():
+                    return os.path.dirname(os.path.dirname(os.path.dirname(path)))
+                return os.path.dirname(os.path.dirname(path))
+
+            visible_cuda_home = cuda_home_from_nvcc(nvcc_path)
+            # Keep a composed toolkit prefix when it supplies the headers and
+            # libraries around a compiler symlink. Pip CUDA shims instead
+            # resolve into the package root, because their visible prefix does
+            # not contain a usable toolkit.
+            if os.path.exists(os.path.join(visible_cuda_home, "include", "cuda_runtime.h")):
+                cuda_home = visible_cuda_home
             else:
-                cuda_home = os.path.dirname(os.path.dirname(nvcc_path))
+                cuda_home = cuda_home_from_nvcc(os.path.realpath(nvcc_path))
 
         elif _get_package_version("nvidia-cuda-nvcc") is not None:
             # Guess #3
@@ -194,8 +231,13 @@ def _find_rocm_home() -> str:
     if rocm_home is None:
         rocmcc_path = shutil.which("hipcc")
         if rocmcc_path is not None:
-            rocm_home = os.path.dirname(os.path.dirname(rocmcc_path))
-        else:
+            candidate = os.path.dirname(os.path.dirname(os.path.realpath(rocmcc_path)))
+            # Only trust a PATH-derived prefix when it carries the public HIP
+            # headers; partial toolchains without them exist in the wild (e.g.
+            # the preview compiler some ROCm 7 installs prepend to PATH).
+            if os.path.exists(os.path.join(candidate, "include", "hip", "hip_runtime.h")):
+                rocm_home = candidate
+        if rocm_home is None:
             rocm_home = "/opt/rocm"
             if not os.path.exists(rocm_home):
                 rocm_home = None
@@ -299,11 +341,17 @@ class EnvVar:
     def __set__(self, instance, value):
         """
         Called when the attribute is assigned to.
-        Stores the value as a runtime override (forced value).
-        Optionally, you can also sync this into os.environ for global effect.
+        Stores the value as an in-memory runtime override (`_forced_value`).
+
+        Note: `env.VAR = value` only updates the current Python process's memory
+        and does NOT modify `os.environ`. It is therefore invisible to child
+        processes (such as `spawn` workers in `par_compile` or compiler
+        subprocesses) and C++ `std::getenv`. Set `os.environ[key]` directly when
+        child-process visibility is required.
         """
         self._forced_value = value
-        # Uncomment the following line if you want the override to persist globally:
+        # NOTE: In-memory only (`env.VAR = value` is invisible to child/spawned
+        # processes and C++ getenv). Uncomment if global os.environ sync is desired:
         # os.environ[self.key] = value
 
 
@@ -360,9 +408,6 @@ class Environment:
     TILELANG_KERNEL_CACHE_USE_LIB_STAMP = EnvVar(
         "TILELANG_KERNEL_CACHE_USE_LIB_STAMP", "0"
     )  # include native TileLang library content hash in kernel cache keys
-    TILELANG_CACHE_VERIFY_HASH = EnvVar(
-        "TILELANG_CACHE_VERIFY_HASH", "1"
-    )  # verify content hashes of cached binary artifacts at load time (set to 0 to only check file sizes)
     TILELANG_CLEANUP_TEMP_FILES = EnvVar(
         "TILELANG_CLEANUP_TEMP_FILES", "1"
     )  # cleanup temporary compiler files/dirs after compilation (set to 0 to keep for debugging)
@@ -384,8 +429,18 @@ class Environment:
     TILELANG_PASS_PROFILE = EnvVar("TILELANG_PASS_PROFILE", "0")  # "0"=off, "1"/"true"=on
     TILELANG_PASS_PROFILE_THRESHOLD_MS = EnvVar("TILELANG_PASS_PROFILE_THRESHOLD_MS", "0")  # 0=show all
 
+    # Host-side profiling for Ascend kernel calls
+    TILELANG_ASCEND_PROFILE = EnvVar(
+        "TILELANG_ASCEND_PROFILE", "0"
+    )  # Python host ranges and native CANN Node reporting for Ascend kernel calls
+
     # Source span injection into tirx IR (error locations / LSP / visualization)
     TILELANG_ENABLE_IR_SPAN = EnvVar("TILELANG_ENABLE_IR_SPAN", "1")  # "1"=on (default), "0"=off
+
+    # Codegen #line emission level (debug info / cuda-gdb source mapping):
+    # 0 = off, 1 = one directive per spanned statement, >= 2 = every line.
+    # Unset keeps the built-in default of the pass config.
+    TILELANG_EMIT_LINE_DIRECTIVES = EnvVar("TILELANG_EMIT_LINE_DIRECTIVES", None)
 
     # Auto-tuning settings
     TILELANG_AUTO_TUNING_DISABLE_CACHE = EnvVar("TILELANG_AUTO_TUNING_DISABLE_CACHE", "0")
@@ -419,6 +474,17 @@ class Environment:
         major, minor = nvcc.parse_compute_version(compute_version)  # split to (8, 6)
         os.environ["TORCH_CUDA_ARCH_LIST"] = f"{major}.{minor}"  # set env var for PyTorch
 
+    def get_cache_read_dirs(self) -> list[str]:
+        """Cache roots in lookup order; the first root is also writable."""
+        roots = self.TILELANG_CACHE_DIR.split(os.pathsep)
+        if any(not root for root in roots):
+            raise ValueError("TILELANG_CACHE_DIR must contain non-empty paths")
+        return roots
+
+    def get_cache_write_dir(self) -> str:
+        """Return the only root used for cache writes and cleanup."""
+        return self.get_cache_read_dirs()[0]
+
     # Cache control API (wrap CacheState)
     def is_cache_enabled(self) -> bool:
         return not self.is_cache_globally_disabled() and CacheState.is_enabled()
@@ -434,9 +500,6 @@ class Environment:
 
     def should_use_kernel_cache_lib_stamp(self) -> bool:
         return str(self.TILELANG_KERNEL_CACHE_USE_LIB_STAMP).lower() in ("1", "true", "yes", "on")
-
-    def should_verify_cache_hash(self) -> bool:
-        return str(self.TILELANG_CACHE_VERIFY_HASH).lower() in ("1", "true", "yes", "on")
 
     def is_autotune_cache_disabled(self) -> bool:
         return self.TILELANG_AUTO_TUNING_DISABLE_CACHE.lower() in ("1", "true", "yes", "on")
@@ -517,6 +580,14 @@ class Environment:
         """Get default verbose flag from environment."""
         return self.TILELANG_DEFAULT_VERBOSE.lower() in ("1", "true", "yes", "on")
 
+    def get_default_emit_line_directives(self) -> int | None:
+        """Default level for the tl.emit_line_directives pass config, or None
+        when the environment says nothing."""
+        value = self.TILELANG_EMIT_LINE_DIRECTIVES
+        if value is None or not str(value).strip():
+            return None
+        return parse_int_level(value, "tl.emit_line_directives")
+
     def get_default_layout_cost_model(self) -> str | None:
         """Default for the `tl.layout_cost_model` pass config, or None when
         unset (the compiler then falls back to its built-in default). An
@@ -576,14 +647,12 @@ def get_cuda_dll_search_dirs() -> list[str]:
     return [os.path.abspath(p) for p in cands if os.path.isdir(p)]
 
 
-def get_windows_runtime_dll_dirs() -> list[str]:
-    """Return Windows-only DLL directories shipped with sibling Python packages.
+def get_runtime_library_dirs() -> list[str]:
+    """Return library directories shipped with sibling Python packages.
 
-    Currently locates ``tvm_ffi`` and ``z3`` install dirs so their DLLs resolve
+    Currently locates ``tvm_ffi`` and ``z3`` install dirs so their libraries resolve
     when TileLang is imported. Each lookup is best-effort; failures are ignored.
     """
-    if not sys.platform.startswith("win32"):
-        return []
     dirs: list[str] = []
     try:
         from tvm_ffi import libinfo as tvm_ffi_libinfo

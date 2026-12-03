@@ -7,7 +7,6 @@ from tilelang._typing import BufferLikeType, BufferLikeTypeTuple, BarrierType, D
 from tilelang import tvm as tvm
 from tilelang.language.common import ptx_arrive_barrier, evaluate
 from tilelang.language.eager.builder import macro
-from tilelang.language.kernel import get_thread_bindings, get_block_extents
 from tvm import DataType, DataTypeCode, tirx
 from tvm.runtime import convert
 from tvm.tirx import PrimExpr, Var, Call, BufferLoad, BufferRegion
@@ -1032,12 +1031,19 @@ def shfl_sync(
 def _validate_predicate(predicate: int | PrimExpr, intrinsic: str) -> PrimExpr:
     """Normalize an intrinsic predicate and reject lossy float-to-int coercion."""
     predicate = tirx.convert(predicate)
-    if DataType(predicate.dtype).type_code not in (
+    dtype = DataType(predicate.dtype)
+    if dtype.type_code not in (
         DataTypeCode.INT,
         DataTypeCode.UINT,
         DataTypeCode.BOOL,
     ):
         raise TypeError(f"T.{intrinsic} requires an integer or boolean predicate, but got {predicate.dtype}.")
+    if dtype.bits > 32:
+        # CUDA's vote/sync builtins take a 32-bit int predicate.  Passing a
+        # 64-bit value narrows it implicitly, so a nonzero value whose low 32
+        # bits are zero (e.g. 1 << 32) would test as false.  Test the full
+        # value here and hand the builtin a boolean.
+        return tirx.NE(predicate, tirx.const(0, dtype))
     return predicate
 
 
@@ -1177,15 +1183,6 @@ def match_all_sync(
     on HIP.
     """
     return tirx.call_intrin("uint32", tirx.op.Op.get("tl.match_all_sync"), _as_uint32_mask(mask), value)
-
-
-def sync_global():
-    """Synchronize all threads in the entire grid."""
-    tx, ty, tz = get_thread_bindings()
-    ex, ey, ez = get_block_extents()
-    print(tx, ty, tz, ex, ey, ez)
-    args = ["global", tx == 0 and ty == 0 and tz == 0, ex * ey * ez]
-    return evaluate(tirx.Call("handle", "tirx.tvm_storage_sync", args))
 
 
 def sync_grid():
@@ -1391,11 +1388,6 @@ def cooperative_tensor_multiply_accumulate(
             trans_b,
         )
     )
-
-
-def loop_break():
-    """Break out of the innermost loop."""
-    return tirx.call_intrin("handle", tirx.op.Op.get("tl.loop_break"))
 
 
 def cp_async_barrier_noinc(barrier: BarrierType):

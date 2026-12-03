@@ -1,9 +1,9 @@
 name: CI
 on:
   pull_request:
+    # CodeRabbit can apply several labels to one PR. Label events must not
+    # restart and cancel the full CI run through the concurrency group below.
     types:
-      - labeled
-      - unlabeled
       - opened
       - synchronize
       - reopened
@@ -38,12 +38,32 @@ jobs:
     name: Quick Lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      run_tests: ${{ steps.changes.outputs.run_tests }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
+
+      - name: Detect documentation-only changes
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Keep tests enabled for manual runs and if the diff cannot be resolved.
+          run_tests=true
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]] &&
+            git diff --quiet --no-renames "${BASE_SHA}...${HEAD_SHA}" -- \
+              . \
+              ':(exclude,glob)**/*.md' \
+              ':(exclude,glob)**/*.rst' \
+              ':(exclude,glob)docs/_static/**'; then
+            run_tests=false
+          fi
+          echo "run_tests=${run_tests}" >> "${GITHUB_OUTPUT}"
 
       - name: Setup Python 3.10
         id: setup-pylowest
@@ -78,6 +98,7 @@ jobs:
     name: Test for Python ${{ matrix.python-version }} with ${{ matrix.runner.toolkit }} (on ${{ matrix.runner.name }})
     if: |
       github.repository_owner == 'tile-ai' &&
+      needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
     runs-on: ${{ matrix.runner.tags }}
@@ -129,6 +150,13 @@ jobs:
           echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
           echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
           echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
+
+          # Isolate JIT temporary artifacts per job under RUNNER_TEMP so concurrent
+          # runners never collide in /tmp or exhaust a small /tmp tmpfs, and GitHub
+          # Actions cleans them up automatically when the job finishes.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          mkdir -p "${TMPDIR}"
+          echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
 
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
@@ -239,6 +267,9 @@ jobs:
             export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/nightly/rocm${ROCM_VERSION_MAJMIN}"
           else
             export PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/rocm${ROCM_VERSION_MAJMIN}"
+            # Keep newer PyPI CUDA wheels from outranking the matching ROCm build
+            # when UV_INDEX_STRATEGY=unsafe-best-match is used for other dependencies.
+            export UV_TORCH_BACKEND="rocm${ROCM_VERSION_MAJMIN}"
           fi
           export UV_INDEX="${PIP_EXTRA_INDEX_URL}"
 
@@ -248,6 +279,9 @@ jobs:
           echo "ROCM_VERSION_MAJMIN_NODOT=${ROCM_VERSION_MAJMIN_NODOT}" | tee -a "${GITHUB_ENV}"
           echo "PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL}" | tee -a "${GITHUB_ENV}"
           echo "UV_INDEX=${UV_INDEX}" | tee -a "${GITHUB_ENV}"
+          if [[ -n "${UV_TORCH_BACKEND:-}" ]]; then
+            echo "UV_TORCH_BACKEND=${UV_TORCH_BACKEND}" | tee -a "${GITHUB_ENV}"
+          fi
 
           if [[ ! -x "$(command -v hipcc)" ]]; then
             export PATH="/opt/rocm/bin:${PATH}"
@@ -270,6 +304,9 @@ jobs:
             export UV_INDEX="${PIP_EXTRA_INDEX_URL}"
             echo "PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL}" | tee -a "${GITHUB_ENV}"
             echo "UV_INDEX=${UV_INDEX}" | tee -a "${GITHUB_ENV}"
+          else
+            # PyTorch 2.15 rejects the Apple Paravirtual GPU on hosted macOS 26 runners.
+            echo "METAL_TORCH_REQUIREMENT=torch==2.14.1" | tee -a "${GITHUB_ENV}"
           fi
 
           echo "USE_METAL=ON" | tee -a "${GITHUB_ENV}"
@@ -299,8 +336,12 @@ jobs:
           set -o pipefail
 
           uv pip install --upgrade pip setuptools wheel
+          if [[ -n "${METAL_TORCH_REQUIREMENT:-}" ]]; then
+            uv pip install -v "${METAL_TORCH_REQUIREMENT}"
+          fi
           if [[ "${UV_INDEX}" == *"/nightly/"* ]]; then
-            uv pip install --prerelease=allow -v torch
+            # Do not let the global unsafe-best-match policy escape the configured nightly index.
+            UV_INDEX_STRATEGY=first-index uv pip install --prerelease=allow -v torch
           fi
           uv pip install -v -r requirements-test.txt
           echo "import torch; print(f'torch: {torch.__version__}')" | uv run --no-project --script -
@@ -318,6 +359,22 @@ jobs:
           echo "::group::torch.utils.collect_env"
           uv run --no-project -m -- torch.utils.collect_env
           echo "::endgroup::"
+
+      - name: Validate ROCm PyTorch backend
+        if: contains(matrix.runner.toolkit, 'ROCm')
+        run: |
+          python - <<'PY'
+          import torch
+
+          backend = (
+              f"torch={torch.__version__}, cuda={torch.version.cuda}, hip={torch.version.hip}"
+          )
+          if torch.version.hip is None or torch.version.cuda is not None:
+              raise RuntimeError(f"ROCm CI requires HIP-enabled PyTorch; got {backend}")
+          if not torch.cuda.is_available():
+              raise RuntimeError(f"ROCm PyTorch cannot access a GPU; {backend}")
+          print(f"Validated ROCm PyTorch: {backend}")
+          PY
 
       - name: Clear uv cache for self-hosted runners (if setup failed)
         if: >-
@@ -357,12 +414,6 @@ jobs:
             ccache -s || true
           fi
 
-      - name: Clean up stale /tmp files (self-hosted runners)
-        if: startsWith(matrix.runner.name, 'self-hosted')
-        run: |
-          rm -f /tmp/tmp*.so /tmp/tmp*.cu /tmp/tmp*.cubin /tmp/tmp*.cpp
-          rm -rf /tmp/tvm-debug-mode-tempdirs /tmp/tilelang_cutedsl_*
-
       - name: Run examples with Python ${{ matrix.python-version }} (${{ matrix.runner.toolkit }})
         if: contains(matrix.runner.toolkit, 'CUDA')
         run: |
@@ -371,8 +422,9 @@ jobs:
             uv run --no-project -m --
             pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
           )
-          "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+          "${PYTEST[@]}" --maxfail=3 --numprocesses=8 --dist worksteal \
             --ignore=../examples/grouped_gemm/test_example_grouped_gemm.py \
+            --ignore=../examples/ascend \
             ../examples
 
       # NVIDIA CUDA tests
@@ -386,6 +438,7 @@ jobs:
             pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
           )
           "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+            -m "not cutedsl" \
             ./python
 
       # AMD ROCm tests
@@ -400,6 +453,20 @@ jobs:
           )
           "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
             ./python
+
+      - name: Run portable examples with Python ${{ matrix.python-version }} (${{ matrix.runner.toolkit }})
+        if: contains(matrix.runner.toolkit, 'ROCm')
+        run: |
+          cd testing
+          PYTEST=(
+            uv run --no-project -m --
+            pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
+          )
+          "${PYTEST[@]}" --maxfail=1 \
+            ../examples/seer_attention/test_block_sparse_attn_tilelang.py::test_block_sparse_attn_tilelang_rocm \
+            ../examples/topk/test_topk_tilelang.py::test_topk_tilelang_rocm \
+            ../examples/deepseek_v32/test_tilelang_example_deepseek_v32.py::test_example_sparse_mla_fwd_rocm \
+            ../examples/grouped_gemm/test_example_grouped_gemm.py::test_example_grouped_gemm_rocm
 
       # Apple Metal tests
       - name: Run Metal tests with Python ${{ matrix.python-version }} (${{ matrix.runner.toolkit }})
@@ -424,12 +491,206 @@ jobs:
             ls -alh $(git status --ignored --porcelain | grep -vE '/$' | grep -oE '\S+$')
           fi
 
-  cutedsl:
-    name: CuTeDSL Examples for Python 3.12 with CUDA-auto (on self-hosted-nvidia)
+  ascend:
+    name: Test for ${{ matrix.backend.name }}
     if: |
       github.repository_owner == 'tile-ai' &&
+      needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    needs: [tests]
+    needs: [lint]
+    strategy:
+      fail-fast: false
+      matrix:
+        backend:
+          - name: AscendC
+            target: ascend
+            unit_markers: not pto
+          - name: PTO
+            target: pto
+            unit_markers: pto
+    runs-on: linux-amd64-a5-4
+    container:
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/tilelang/tilelang-ascend:cann9.2.0-ubuntu22.04-py3.12
+    timeout-minutes: 120
+    env:
+      PIP_USER: "0"
+      USE_CUDA: "OFF"
+      USE_ASCEND: "ON"
+      CMAKE_BUILD_PARALLEL_LEVEL: "64"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Trust the mounted workspace for git
+        run: |
+          # The container runs as root over the host-mounted workspace, so git
+          # rejects it as "dubious ownership"; CMake's submodule check needs it.
+          git config --global --add safe.directory '*'
+
+      - name: Set up environment and build Ascend
+        id: ascend-build
+        shell: bash
+        run: |
+          # Keep the runner's preinstalled Torch/Torch-NPU stack.
+          CI_BASE_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          for CANN_SET_ENV in \
+            "${ASCEND_HOME_PATH:-}/set_env.sh" \
+            "${ASCEND_TOOLKIT_HOME:-}/set_env.sh" \
+            /usr/local/Ascend/ascend-toolkit/set_env.sh \
+            /usr/local/Ascend/cann-*/set_env.sh; do
+            if [[ -f "${CANN_SET_ENV}" ]]; then
+              source "${CANN_SET_ENV}"
+              break
+            fi
+          done
+          export LD_LIBRARY_PATH="/usr/local/Ascend/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver_libs:${LD_LIBRARY_PATH:-}"
+          # Persist the CANN environment for subsequent test steps.
+          for ENV_NAME in PATH LD_LIBRARY_PATH PYTHONPATH BISHENG_HOME TOOLCHAIN_HOME \
+            ASCEND_HOME_PATH ASCEND_TOOLKIT_HOME ASCEND_OPP_PATH ASCEND_AICPU_PATH \
+            ASCEND_CUSTOM_OPP_PATH; do
+            if [[ -v "${ENV_NAME}" ]]; then
+              echo "${ENV_NAME}=${!ENV_NAME}" >> "${GITHUB_ENV}"
+            fi
+          done
+
+          uv venv --clear --system-site-packages --python "${CI_BASE_PYTHON}" .venv
+          source .venv/bin/activate
+          export PIP_CONSTRAINT="${RUNNER_TEMP}/ascend-torch-constraints.txt"
+          python - <<'PY'
+          import os
+          from importlib.metadata import version
+          import torch
+          import torch_npu
+
+          assert torch.npu.is_available(), "Ascend CI requires an available NPU"
+          with open(os.environ["PIP_CONSTRAINT"], "w") as constraints:
+              for package in ("torch", "torch_npu"):
+                  requirement = f"{package}=={version(package)}"
+                  constraints.write(f"{requirement}\n")
+                  print(requirement)
+          PY
+
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -v -r requirements-test.txt pybind11==2.12.0
+          python -m pip install -v .
+
+      - name: Replace CANN PTOAS with PyPI PTOAS
+        id: ptoas
+        if: ${{ matrix.backend.target == 'pto' && steps.ascend-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+
+          python - <<'PY'
+          import platform
+          import sys
+
+          assert sys.version_info[:2] == (3, 12), sys.version
+          assert platform.machine() == "x86_64", platform.machine()
+          PY
+
+          CANN_HOME="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-}}"
+          PTOAS_UNINSTALL="${CANN_HOME}/share/info/pto_as/script/uninstall.sh"
+          if [[ ! -x "${PTOAS_UNINSTALL}" ]]; then
+            echo "Could not find the CANN PTOAS component uninstaller (ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-unset}, ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-unset})." >&2
+            exit 1
+          fi
+
+          echo "Removing only the CANN PTOAS component from ${CANN_HOME}."
+          "${PTOAS_UNINSTALL}" --quiet
+
+          # Use the configured package index and its latest compatible release.
+          python -m pip install --upgrade \
+            --no-deps \
+            --only-binary=:all: \
+            ptoas
+
+          python - <<'PY'
+          import importlib
+          import importlib.metadata
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+
+          prefix = pathlib.Path(sys.prefix).resolve()
+          executable_path = shutil.which("ptoas")
+          assert executable_path is not None, "ptoas executable was not installed"
+          executable = pathlib.Path(executable_path).resolve()
+          installed_version = importlib.metadata.version("ptoas")
+          print(f"ptoas package version: {installed_version}")
+          assert executable.is_relative_to(prefix), executable
+          print(f"ptoas executable: {executable}")
+          cli_version = subprocess.check_output([str(executable), "--version"], text=True).strip()
+          assert cli_version == f"ptoas {installed_version}", cli_version
+          print(cli_version)
+          for module_name in (
+              "ptoas",
+              "ptoas._core",
+              "ptodsl",
+              "ptoas.mlir.ir",
+              "ptoas.mlir._mlir_libs._mlir",
+          ):
+              module = importlib.import_module(module_name)
+              module_path = pathlib.Path(module.__file__).resolve()
+              assert module_path.is_relative_to(prefix), (module_name, module_path)
+              print(f"{module_name}: {module_path}")
+          PY
+
+      - name: Run ${{ matrix.backend.name }} examples
+        id: backend-examples
+        if: ${{ !cancelled() && steps.ascend-build.outcome == 'success' && (matrix.backend.target != 'pto' || steps.ptoas.outcome == 'success') }}
+        shell: bash
+        env:
+          TILELANG_DEFAULT_TARGET: ${{ matrix.backend.target }}
+          TILELANG_EXECUTION_BACKEND: auto
+        run: |
+          source .venv/bin/activate
+          python -m pytest --verbose --durations=0 --maxfail=3 -n 4 examples/ascend
+
+      - name: Run ${{ matrix.backend.name }} unit tests
+        id: backend-unit-tests
+        if: ${{ !cancelled() && steps.ascend-build.outcome == 'success' && (matrix.backend.target != 'pto' || steps.ptoas.outcome == 'success') }}
+        shell: bash
+        env:
+          TEST_MARKERS: ${{ matrix.backend.unit_markers }}
+        run: |
+          source .venv/bin/activate
+          python -m pytest --verbose --durations=0 --maxfail=3 -n 32 -m "${TEST_MARKERS}" testing/ascend
+
+      - name: Summarize ${{ matrix.backend.name }} results
+        if: ${{ always() }}
+        shell: bash
+        env:
+          BACKEND_NAME: ${{ matrix.backend.name }}
+          BUILD_RESULT: ${{ steps.ascend-build.outcome }}
+          PTOAS_RESULT: ${{ steps.ptoas.outcome }}
+          EXAMPLES_RESULT: ${{ steps.backend-examples.outcome }}
+          UNIT_RESULT: ${{ steps.backend-unit-tests.outcome }}
+        run: |
+          {
+            echo "### Test for ${BACKEND_NAME}"
+            echo
+            echo "| Step | Result |"
+            echo "| --- | --- |"
+            echo "| Build | ${BUILD_RESULT} |"
+            echo "| PTOAS replacement | ${PTOAS_RESULT} |"
+            echo "| ${BACKEND_NAME} examples | ${EXAMPLES_RESULT} |"
+            echo "| Unit tests | ${UNIT_RESULT} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  cutedsl:
+    name: Test for CuTeDSL with Python 3.12 and CUDA-auto (on self-hosted-nvidia)
+    if: |
+      github.repository_owner == 'tile-ai' &&
+      needs.lint.outputs.run_tests == 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [lint]
     runs-on: [self-hosted, nvidia]
     timeout-minutes: 120
 
@@ -458,6 +719,13 @@ jobs:
           echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
           echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
           echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
+
+          # Isolate JIT temporary artifacts per job under RUNNER_TEMP so concurrent
+          # runners never collide in /tmp or exhaust a small /tmp tmpfs, and GitHub
+          # Actions cleans them up automatically when the job finishes.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          mkdir -p "${TMPDIR}"
+          echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
 
       - name: Setup ccache (self-hosted runners)
         run: |
@@ -541,8 +809,9 @@ jobs:
           uv pip install --upgrade pip setuptools wheel
           uv pip install -v -r requirements-test.txt
           echo "import torch; print(f'torch: {torch.__version__}')" | uv run --no-project --script -
-          uv pip install --no-build-isolation-package=flash-attn -v -r requirements-test-cuda.txt
+          uv pip install --no-build-isolation-package=flash-attn -v -r requirements-test-cutedsl.txt
           echo "import flash_attn; print(f'flash_attn: {flash_attn.__version__}')" | uv run --no-project --script -
+          echo "import importlib.metadata; print(f'nvidia-cutlass-dsl: {importlib.metadata.version(\"nvidia-cutlass-dsl\")}')" | uv run --no-project --script -
           echo "::group::torch.utils.collect_env"
           uv run --no-project -m -- torch.utils.collect_env
           echo "::endgroup::"
@@ -568,14 +837,7 @@ jobs:
             ccache -s || true
           fi
 
-      - name: Clean up stale /tmp files (self-hosted runners)
-        run: |
-          rm -f /tmp/tmp*.so /tmp/tmp*.cu /tmp/tmp*.cubin /tmp/tmp*.cpp
-          rm -rf /tmp/tvm-debug-mode-tempdirs /tmp/tilelang_cutedsl_*
-
-      - name: Run CuTeDSL examples with Python 3.12 (CUDA-auto)
-        env:
-          TILELANG_TARGET: cutedsl
+      - name: Run CuTeDSL unit tests with Python 3.12 (CUDA-auto)
         run: |
           cd testing
           PYTEST=(
@@ -583,6 +845,20 @@ jobs:
             pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
           )
           "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+            -m cutedsl \
+            ./python
+
+      - name: Run CuTeDSL examples with Python 3.12 (CUDA-auto)
+        env:
+          TILELANG_DEFAULT_TARGET: cutedsl
+        run: |
+          cd testing
+          PYTEST=(
+            uv run --no-project -m --
+            pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
+          )
+          "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+            --ignore=../examples/ascend \
             ../examples
 
       - name: List generated files

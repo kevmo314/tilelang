@@ -64,6 +64,7 @@ import tilelang
 import tilelang.language as T
 from tilelang.cuda.intrinsics import make_mma_swizzle_layout
 
+
 def matmul(M, N, K, block_M, block_N, block_K, dtype="float16", accum_dtype="float"):
     @T.prim_func
     def main(
@@ -75,7 +76,7 @@ def matmul(M, N, K, block_M, block_N, block_K, dtype="float16", accum_dtype="flo
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
             A_shared = T.alloc_shared((block_M, block_K), dtype)
             B_shared = T.alloc_shared((block_K, block_N), dtype)
-            C_local  = T.alloc_fragment((block_M, block_N), accum_dtype)
+            C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
 
             # Optional layout hints (commented out by default)
             # T.annotate_layout({
@@ -104,6 +105,7 @@ def matmul(M, N, K, block_M, block_N, block_K, dtype="float16", accum_dtype="flo
             T.copy(C_local, C[by * block_M, bx * block_N])
 
     return main
+
 
 # 1. Create the TileLang function
 func = matmul(1024, 1024, 1024, 128, 128, 32)
@@ -158,7 +160,7 @@ with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx,
 ```python
 A_shared = T.alloc_shared((block_M, block_K), dtype)
 B_shared = T.alloc_shared((block_K, block_N), dtype)
-C_local  = T.alloc_fragment((block_M, block_N), accum_dtype)
+C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
 ```
 
 - `T.alloc_shared` allocates shared memory across the entire thread block.
@@ -197,7 +199,7 @@ T.gemm(A_shared, B_shared, C_local)
 ```
 
 - A single call that performs a tile-level matrix multiplication using the specified buffers.
-- Under the hood, for NVIDIA targets, it can use CUTLASS/Cute or WMMA instructions. On AMD GPUs, TileLang emits HIP code built on MFMA compiler intrinsics.
+- Under the hood, for NVIDIA targets, it can use CUTLASS/Cute or WMMA instructions. On AMD GPUs, TileLang emits HIP code using MFMA or WMMA compiler intrinsics, depending on the target architecture.
 
 6. **Copying Back Results**:
 
@@ -206,6 +208,42 @@ T.copy(C_local, C[by * block_M, bx * block_N])
 ```
 
 - After computation, data in the local register fragment is written back to global memory.
+
+### Linear Shared Layouts on gfx1200
+
+Use `make_linear_layout` from `tilelang.layout` to keep GEMM operands in row-major shared storage. This support is limited to AMD's `gfx1200` ISA target. Inside a `T.prim_func`:
+
+```python
+with T.Kernel(1, threads=32):
+    A_shared = T.alloc_shared((16, 32), "bfloat16")
+    B_shared = T.alloc_shared((32, 32), "bfloat16")
+    C_local = T.alloc_fragment((16, 32), "float32")
+    T.annotate_layout(
+        {
+            A_shared: make_linear_layout(A_shared),
+            B_shared: make_linear_layout(B_shared),
+        }
+    )
+    T.clear(C_local)
+    # Copy the input tiles into A_shared and B_shared, then compute:
+    T.gemm(A_shared, B_shared, C_local)
+```
+
+Requirements:
+
+- Use FP16 or BF16 shared-memory operands with the same dtype for A and B, FP32 accumulation, no transposes, and `k_pack=1` (the default). Tile M, N and K must be constant multiples of 16; global matrix dimensions may have tails when copies handle their bounds.
+- Each operand must cover its entire contiguous 2D buffer, with zero region and element offsets, no explicit strides, and alignment of at least 16 bytes and divisible by 16. Ordinary `T.alloc_shared` allocations provide this alignment.
+- Use the exact input shape and mapping returned by `make_linear_layout`; custom mappings are not supported.
+
+Either or both input buffers may be annotated; an unannotated operand keeps its default inferred layout. Linear layouts do not guarantee better performance.
+
+The annotation controls the physical storage of A/B; producers such as `T.copy` and `T.Parallel` still use logical indices. A shared operand may be reused by multiple supported NN GEMMs, including calls that accumulate into the same initialized FP32 fragment. Each call must satisfy the storage and dtype requirements above.
+
+C retains its inferred WMMA fragment layout. Subsequent elementwise operations and reductions also use logical indices; no manual lane or register remapping is required. Regression coverage composes parallel shared-memory producers, operand reuse, accumulation, a bias/ReLU epilogue and row reduction for all four A/B layout combinations in both precisions. This does not imply support for arbitrary explicit C layouts or shared-memory accumulators.
+
+This support reuses the existing WMMA loads and scheduling. Selecting linear storage does not enable a new fragment mapping or automatic tuning; compare performance for the complete kernel, including its producers and consumers.
+
+Execution has been validated with `num_stages=0`. A compile-only regression also checks that requesting `num_stages=2` preserves the single-stage shared-memory footprint and valid WMMA operand loads: the current gfx1200 planner disables software pipelining. This does not validate staged shared storage or pipelined execution.
 
 ## Comparison with Other DSLs
 

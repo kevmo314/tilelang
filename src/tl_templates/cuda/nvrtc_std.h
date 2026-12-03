@@ -88,6 +88,33 @@ template <class T> struct is_same<T, T> : true_type {};
 template <class T, class U>
 inline constexpr bool is_same_v = is_same<T, U>::value;
 
+template <class T> struct is_integral : false_type {};
+
+template <> struct is_integral<bool> : true_type {};
+template <> struct is_integral<char> : true_type {};
+template <> struct is_integral<signed char> : true_type {};
+template <> struct is_integral<unsigned char> : true_type {};
+template <> struct is_integral<wchar_t> : true_type {};
+template <> struct is_integral<char16_t> : true_type {};
+template <> struct is_integral<char32_t> : true_type {};
+#ifdef __cpp_char8_t
+template <> struct is_integral<char8_t> : true_type {};
+#endif
+template <> struct is_integral<short> : true_type {};
+template <> struct is_integral<unsigned short> : true_type {};
+template <> struct is_integral<int> : true_type {};
+template <> struct is_integral<unsigned int> : true_type {};
+template <> struct is_integral<long> : true_type {};
+template <> struct is_integral<unsigned long> : true_type {};
+template <> struct is_integral<long long> : true_type {};
+template <> struct is_integral<unsigned long long> : true_type {};
+
+template <class T> struct is_integral<const T> : is_integral<T> {};
+template <class T> struct is_integral<volatile T> : is_integral<T> {};
+template <class T> struct is_integral<const volatile T> : is_integral<T> {};
+
+template <class T> inline constexpr bool is_integral_v = is_integral<T>::value;
+
 template <class T> struct is_void : false_type {};
 
 template <> struct is_void<void> : true_type {};
@@ -188,5 +215,20 @@ struct extent<T[N], I> : extent<T, I - 1> {};
 template <class T, unsigned I = 0>
 inline constexpr size_t extent_v = extent<T, I>::value;
 } // namespace std
+
+// Programmatic dependent launch. CUDA 13's cuda_device_runtime_api.h cannot be
+// compiled by NVRTC: it needs types from driver_types.h, whose body is skipped
+// when NVRTC defines __CUDACC_RTC_MINIMAL__. Both entry points are a single PTX
+// instruction, so provide them here (matching the header's definitions).
+#if !defined(__CUDA_DEVICE_RUNTIME_API_H__)
+static __inline__ __device__ void cudaGridDependencySynchronize(void) {
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+
+static __inline__ __device__ void
+cudaTriggerProgrammaticLaunchCompletion(void) {
+  asm volatile("griddepcontrol.launch_dependents;" :::);
+}
+#endif
 
 #endif // __CUDACC_RTC__

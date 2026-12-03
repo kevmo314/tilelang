@@ -194,7 +194,7 @@ def run_atomic_addx4(M, N, block_M, block_N):
     import torch
 
     A = torch.randn(M, N, dtype=torch.float32).cuda()
-    B = torch.zeros(M, N, dtype=torch.float32).cuda()
+    B = torch.randn(M, N, dtype=torch.float32).cuda()
     ref_B = B.clone()
 
     for i in range(M):
@@ -341,6 +341,197 @@ def lower_tma_atomic_add(dtype, arch="sm_90", shape=(16, 16), explicit_layout=Fa
             tma_atomic_add_compile_program(dtype, shape=shape, explicit_layout=explicit_layout),
             target=target,
         )
+
+
+def region_atomic_program(operation, source_shape=(4, 8, 16), destination_shape=(8, 16)):
+    @T.prim_func
+    def main(
+        A: T.Tensor(source_shape, "float32"),
+        B: T.Tensor(destination_shape, "float32"),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared(source_shape, "float32")
+            B_shared = T.alloc_shared(destination_shape, "float32")
+            T.clear(A_shared)
+            T.clear(B_shared)
+            source_region = tuple(slice(None) for _ in source_shape)
+            destination_region = tuple(slice(None) for _ in destination_shape)
+            if operation == "add":
+                T.atomic_add(B_shared[destination_region], A_shared[source_region])
+            elif operation == "max":
+                T.atomic_max(B_shared[destination_region], A_shared[source_region])
+            else:
+                T.atomic_min(B_shared[destination_region], A_shared[source_region])
+
+    return main
+
+
+@pytest.fixture(
+    params=[
+        pytest.param("cuda", marks=tilelang.testing.requires_cuda.marks(support_required="compile-only")),
+        pytest.param("hip", marks=tilelang.testing.requires_rocm.marks(support_required="compile-only")),
+    ]
+)
+def region_atomic_target(request):
+    kind = request.param
+    if tvm.get_global_func(f"target.build.tilelang_{kind}_without_compile", allow_missing=True) is None:
+        pytest.skip(f"TileLang {kind} codegen is not enabled")
+    config = {"kind": "cuda", "arch": "sm_89"} if kind == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
+    return tvm.target.Target(config)
+
+
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+@pytest.mark.parametrize(
+    "source_shape,destination_shape",
+    [
+        ((4, 8, 16), (8, 16)),
+        ((2, 4, 8, 16), (8, 16)),
+        ((8, 16), (4, 8, 16)),
+        ((1, 8, 16), (4, 8, 16)),
+    ],
+)
+def test_region_atomic_rank_mismatch_has_diagnostic(operation, source_shape, destination_shape, region_atomic_target):
+    with region_atomic_target, pytest.raises(ValueError, match="Cannot map atomic region") as exc_info:
+        tilelang.lower(
+            region_atomic_program(operation, source_shape, destination_shape),
+            target=region_atomic_target,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+    message = str(exc_info.value)
+    for context in (f"tl.atomic_{operation}_elem_op", "src=A_shared", "dst=B_shared", "src_range=", "dst_range="):
+        assert context in message
+
+
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+@pytest.mark.parametrize(
+    "source_shape,destination_shape",
+    [
+        ((4, 16), (8, 8)),
+        ((8, 8), (4, 16)),
+        ((8, 4), (8, 8)),
+        ((8, 16), (8, 8)),
+        ((1, 4, 1, 16), (8, 1, 8)),
+        ((8, 1, 16), (1, 8, 8, 1)),
+        ((8,), (1,)),
+    ],
+)
+def test_region_atomic_extent_mismatch_has_diagnostic(operation, source_shape, destination_shape, region_atomic_target):
+    with region_atomic_target, pytest.raises(ValueError, match="Cannot map atomic region") as exc_info:
+        tilelang.lower(
+            region_atomic_program(operation, source_shape, destination_shape),
+            target=region_atomic_target,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+    message = str(exc_info.value)
+    for context in (f"tl.atomic_{operation}_elem_op", "extent", "src=A_shared", "dst=B_shared", "src_range=", "dst_range="):
+        assert context in message
+
+
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+@pytest.mark.parametrize(
+    "source_shape,destination_shape",
+    [
+        ((8, 16), (8, 16)),
+        ((1, 8, 16), (8, 16)),
+        ((8, 1, 16), (1, 8, 16, 1)),
+        ((1, 1), (1,)),
+    ],
+)
+def test_region_atomic_matching_rank_is_accepted(operation, source_shape, destination_shape, region_atomic_target):
+    with region_atomic_target:
+        tilelang.lower(
+            region_atomic_program(operation, source_shape, destination_shape),
+            target=region_atomic_target,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+
+
+def region_atomic_offset_program(operation):
+    atomic_op = getattr(T, f"atomic_{operation}")
+
+    @T.prim_func
+    def main(A: T.Tensor((10, 12), "float32"), B: T.Tensor((12, 16), "float32")):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((10, 12), "float32")
+            T.copy(A, A_shared)
+            atomic_op(B[3:11, 4:12], A_shared[1:9, 2:10])
+
+    return main
+
+
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+def test_region_atomic_matching_extents_with_offsets_codegen(operation, region_atomic_target):
+    with region_atomic_target:
+        artifact = tilelang.lower(
+            region_atomic_offset_program(operation),
+            target=region_atomic_target,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+    assert f"Atomic{operation.title()}(" in artifact.kernel_source
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+def test_region_atomic_matching_extents_with_offsets(operation):
+    kernel = tilelang.compile(region_atomic_offset_program(operation))
+    source = torch.arange(120, dtype=torch.float32, device="cuda").reshape(10, 12)
+    destination = torch.full((12, 16), 200.0 if operation == "min" else 1.0, device="cuda")
+    expected = destination.clone()
+    expected[3:11, 4:12] = source[1:9, 2:10] + (1.0 if operation == "add" else 0.0)
+
+    kernel(source, destination)
+    torch.testing.assert_close(destination, expected, rtol=0, atol=0)
+
+
+def region_atomic_scalar_source_program(operation, source_form, source_index=1):
+    atomic_op = getattr(T, f"atomic_{operation}")
+
+    @T.prim_func
+    def main(A: T.Tensor((4,), "float32"), B: T.Tensor((20,), "float32")):
+        with T.Kernel(1, threads=128):
+            if source_form == "load":
+                atomic_op(B[2:18], A[source_index])
+            elif source_form == "region":
+                atomic_op(B[2:18], A[source_index : source_index + 1])
+            else:
+                atomic_op(B[2:18], A[source_index] + 1.0)
+
+    return main
+
+
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+@pytest.mark.parametrize("source_form", ["load", "region", "expression"])
+@pytest.mark.parametrize("source_index", [0, 1])
+def test_region_atomic_scalar_source_codegen(operation, source_form, source_index, region_atomic_target):
+    with region_atomic_target:
+        artifact = tilelang.lower(
+            region_atomic_scalar_source_program(operation, source_form, source_index),
+            target=region_atomic_target,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+    assert f"A[{source_index}]" in artifact.kernel_source
+    assert f"Atomic{operation.title()}(" in artifact.kernel_source
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("operation", ["add", "max", "min"])
+@pytest.mark.parametrize("source_form", ["load", "region", "expression"])
+@pytest.mark.parametrize("source_index", [0, 1])
+def test_region_atomic_scalar_source(operation, source_form, source_index):
+    kernel = tilelang.compile(region_atomic_scalar_source_program(operation, source_form, source_index))
+    source = torch.tensor([99.0, 3.0, -77.0, 55.0], device="cuda")
+    value = (99.0 if source_index == 0 else 3.0) + (1.0 if source_form == "expression" else 0.0)
+    destination = torch.full((20,), value + 4.0 if operation == "min" else 1.0, device="cuda")
+    expected = destination.clone()
+    expected[2:18] = 1.0 + value if operation == "add" else value
+
+    kernel(source, destination)
+    torch.testing.assert_close(destination, expected, rtol=0, atol=0)
 
 
 def get_tma_atomic_add_descriptor_args(artifact):
@@ -500,8 +691,10 @@ def test_tma_atomic_add_rejects_unencodable_explicit_layout():
 
 
 def run_atomic_add_auto_vectorized(K, M, N, block_M, block_N, dtype=T.float32):
-    tilelang.disable_cache()
-    kernel = atomic_add_program(K, M, N, block_M, block_N, dtype=dtype)
+    # Compile through the JIT wrapper explicitly: a plain call may return a
+    # kernel the wrapper already built, bypassing the compile this asserts on.
+    with tilelang.testing.without_kernel_cache():
+        kernel = atomic_add_program.compile(K, M, N, block_M, block_N, dtype=dtype)
     assert "AtomicAddx4" in kernel.get_kernel_source()
 
 
@@ -534,12 +727,12 @@ def atomic_add_vectorized_memory_order_program(N, threads, memory_order, dtype=T
 
 def run_atomic_add_vectorized_memory_order(N, threads, memory_order, memory_order_id, dtype=T.float16):
     # A vectorized atomic add must carry the requested memory order, just like
-    # the scalar lowering of the same call does. Cache disabled because the key
-    # does not cover the native library by default, so a stale pre-fix kernel
-    # source would otherwise be served here.
-    tilelang.disable_cache()
-    try:
-        kernel = atomic_add_vectorized_memory_order_program(N, threads, memory_order, dtype=dtype)
+    # the scalar lowering of the same call does. Compile through the JIT wrapper
+    # inside a cache-bypass scope: the disk key does not cover the native library
+    # by default, and a plain call could also return the wrapper's cached kernel,
+    # so a stale pre-fix source would otherwise be served here.
+    with tilelang.testing.without_kernel_cache():
+        kernel = atomic_add_vectorized_memory_order_program.compile(N, threads, memory_order, dtype=dtype)
 
         wide_calls = re.findall(r"AtomicAddx\d\([^;]*\);", kernel.get_kernel_source())
         assert wide_calls, f"expected a vectorized atomic add, got:\n{kernel.get_kernel_source()}"
@@ -553,8 +746,6 @@ def run_atomic_add_vectorized_memory_order(N, threads, memory_order, memory_orde
         Out = torch.zeros(N, dtype=torch_dtype).cuda()
         kernel(X, Out)
         torch.testing.assert_close(Out, X, atol=1e-2, rtol=1e-2)
-    finally:
-        tilelang.enable_cache()
 
 
 @tilelang.jit
@@ -936,6 +1127,32 @@ def test_atomic_min():
     run_atomic_min(4, 64, 64, 16, 16)
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("op", ["add", "max", "min"])
+@pytest.mark.parametrize("return_prev", [False, True])
+def test_atomic_int64(op, return_prev):
+    atomic = getattr(T, f"atomic_{op}")
+
+    @T.prim_func
+    def main(A: T.Tensor((32,), "int64"), B: T.Tensor((32,), "int64"), Prev: T.Tensor((32,), "int64")):
+        with T.Kernel(1, threads=32):
+            i = T.get_thread_binding()
+            if return_prev:
+                Prev[i] = atomic(B[i], A[i], return_prev=True)
+            else:
+                atomic(B[i], A[i])
+
+    kernel = tilelang.compile(main, target="cuda")
+    a = torch.tensor([1 << 40, -(1 << 40), -7, 7, -9, 9, 0, 0] * 4, dtype=torch.int64, device="cuda")
+    initial = torch.tensor([-(1 << 40), 1 << 40, -3, 3, -9, 9, -1, 1] * 4, dtype=torch.int64, device="cuda")
+    b, prev = initial.clone(), torch.empty_like(initial)
+    reference = {"add": torch.add, "max": torch.maximum, "min": torch.minimum}[op]
+    kernel(a, b, prev)
+    torch.testing.assert_close(b, reference(initial, a), rtol=0, atol=0)
+    if return_prev:
+        torch.testing.assert_close(prev, initial, rtol=0, atol=0)
+
+
 # ======== fp16/bf16 scalar max/min value-dtype conversion (issue #2758) ========
 
 
@@ -995,6 +1212,28 @@ def test_atomic_min_scalar_bf16():
 
 def test_atomic_load_store():
     run_atomic_load_store(64, 64, 16, 16)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype", ["int32", "int64", "float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("memory_order", ["relaxed", "release", "seq_cst"])
+def test_atomic_store_dtype(dtype, memory_order):
+    @T.prim_func
+    def main(A: T.Tensor((32,), dtype), B: T.Tensor((32,), dtype)):
+        with T.Kernel(1, threads=32):
+            i = T.get_thread_binding()
+            T.atomic_store(B[i], A[i], memory_order=memory_order)
+
+    kernel = tilelang.compile(main, target="cuda")
+    values = [-7, 0, 3, 9]
+    if dtype == "int64":
+        values = [-(1 << 40), -7, 3, 1 << 40]
+    elif dtype.startswith("float") or dtype == "bfloat16":
+        values += [-0.0, float("inf"), -float("inf"), float("nan")]
+    a = torch.tensor(values * (32 // len(values)), dtype=getattr(torch, dtype), device="cuda")
+    b = torch.full_like(a, 42)
+    kernel(a, b)
+    assert torch.equal(b.view(torch.uint8), a.view(torch.uint8))
 
 
 # ======================= Tile-level atomic max/min =======================
@@ -1340,6 +1579,43 @@ def test_atomic_add_contended_bf16():
     # bf16 is the dtype whose pre-SM80 add is a CAS loop; float32 contention is
     # already covered by the multi-block test_atomic_add above.
     run_atomic_add_contended(128, 128, T.bfloat16)
+    # With more elements than threads the loop vectorizes; the shared constant
+    # destination must stay scalar instead of widening to AtomicAddx2.
+    run_atomic_add_contended(256, 128, T.bfloat16)
+
+
+@tilelang.jit
+def atomic_add_fp32_shared_sm90_program(N, threads):
+    @T.prim_func
+    def atomic_add_fp32_shared_sm90(A: T.Tensor((N,), T.float32), Out: T.Tensor((N,), T.float32)):
+        with T.Kernel(1, threads=threads):
+            shared = T.alloc_shared((N,), T.float32)
+            for i in T.Parallel(N):
+                shared[i] = T.float32(0)
+            for i in T.Parallel(N):
+                T.atomic_add(shared[i], A[i])
+            for i in T.Parallel(N):
+                Out[i] = shared[i]
+
+    return atomic_add_fp32_shared_sm90
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+def test_atomic_add_fp32_shared_stays_scalar_on_sm90():
+    n = 256
+    kernel = atomic_add_fp32_shared_sm90_program(n, 128)
+    source = kernel.get_kernel_source()
+
+    assert "AtomicAdd(" in source
+    assert "AtomicAddx2(" not in source
+    assert "AtomicAddx4(" not in source
+
+    a = torch.arange(n, dtype=torch.float32, device="cuda")
+    out = torch.empty_like(a)
+    kernel(a, out)
+
+    torch.testing.assert_close(out, a, atol=0, rtol=0)
 
 
 @tilelang.jit(target={"kind": "cuda", "arch": "sm_75"})
@@ -1379,6 +1655,155 @@ def test_atomic_add_bf16_compiles_for_sm75():
         "AtomicAddx4Ret(",
     ):
         assert helper in source, f"{helper} not exercised by the sm_75 kernel"
+
+
+# ======================= Invariant atomic destination =======================
+
+_INV_N = 64
+_INV_EXTENT = 8
+
+
+def _invariant_index(which, i):
+    if which == 0:  # contiguous, aligned
+        return i
+    if which == 1:  # contiguous with an even base
+        return i + 2
+    if which == 2:  # invariant within the 2-lane boundary
+        return i // 2
+    if which == 3:  # invariant, aligned base
+        return (i // 2) * 2
+    if which == 4:  # constant destination
+        return 0
+    if which == 5:  # invariant, odd base
+        return (i // 2) * 2 + 1
+    if which == 6:  # two-periodic: agrees on lanes 0/1, repeats at width 4
+        return i % 2
+    raise ValueError(f"unknown case {which}")
+
+
+# (which, dtype, max_width): bound on the vector width the destination may use.
+# A destination with a valid contiguous run of k elements bounds at k (4 is the
+# widest any target emits), so the assertion is target independent.
+_INVARIANT_CASES = [
+    (0, T.float16, 4),  # B[i]
+    (1, T.float16, 4),  # B[i+2]
+    (2, T.float16, 1),  # B[i//2]
+    (3, T.float16, 1),  # B[(i//2)*2]
+    (4, T.float16, 1),  # B[0]
+    (5, T.float16, 1),  # B[(i//2)*2+1]
+    (6, T.float32, 2),  # B[i%2]: only lanes 0/1 form a valid run
+]
+
+
+@tilelang.jit
+def atomic_add_invariant_program(which, dtype=T.float16):
+    @T.prim_func
+    def atomic_add_invariant(A: T.Tensor((_INV_EXTENT,), dtype), B: T.Tensor((_INV_N,), dtype)):
+        with T.Kernel(1, threads=1) as _:
+            A_local = T.alloc_fragment((_INV_EXTENT,), dtype)
+            for i in T.Parallel(_INV_EXTENT):
+                A_local[i] = A[i]
+            for i in T.Parallel(_INV_EXTENT):
+                T.atomic_add(B[_invariant_index(which, i)], A_local[i])
+
+    return atomic_add_invariant
+
+
+@tilelang.jit
+def atomic_add_invariant_shared_program(dtype=T.float16):
+    @T.prim_func
+    def atomic_add_invariant_shared(A: T.Tensor((_INV_EXTENT,), dtype), B: T.Tensor((_INV_N,), dtype)):
+        with T.Kernel(1, threads=1) as _:
+            A_local = T.alloc_fragment((_INV_EXTENT,), dtype)
+            B_shared = T.alloc_shared((_INV_N,), dtype)
+            for i in T.Parallel(_INV_N):
+                B_shared[i] = B[i]
+            for i in T.Parallel(_INV_EXTENT):
+                A_local[i] = A[i]
+            for i in T.Parallel(_INV_EXTENT):
+                T.atomic_add(B_shared[i // 2], A_local[i])
+            for i in T.Parallel(_INV_N):
+                B[i] = B_shared[i]
+
+    return atomic_add_invariant_shared
+
+
+@tilelang.jit
+def atomic_add_invariant_memory_order_program(dtype=T.float16):
+    @T.prim_func
+    def atomic_add_invariant_memory_order(A: T.Tensor((_INV_EXTENT,), dtype), B: T.Tensor((_INV_N,), dtype)):
+        with T.Kernel(1, threads=1) as _:
+            A_local = T.alloc_fragment((_INV_EXTENT,), dtype)
+            for i in T.Parallel(_INV_EXTENT):
+                A_local[i] = A[i]
+            for i in T.Parallel(_INV_EXTENT):
+                T.atomic_add(B[i // 2], A_local[i], memory_order="relaxed")
+
+    return atomic_add_invariant_memory_order
+
+
+def _invariant_reference(which, a):
+    ref = torch.zeros(_INV_N, dtype=a.dtype, device=a.device)
+    for i in range(_INV_EXTENT):
+        ref[_invariant_index(which, i)] += a[i]
+    return ref
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("which,dtype,max_width", _INVARIANT_CASES + [(2, T.float32, 1), (5, T.float32, 1)])
+def test_atomic_add_invariant_destination(which, dtype, max_width):
+    kernel = atomic_add_invariant_program(which, dtype)
+    widths = [int(w) for w in re.findall(r"AtomicAddx(\d)", kernel.get_kernel_source())]
+    assert all(w <= max_width for w in widths), (which, widths, max_width)
+    a = torch.arange(1, _INV_EXTENT + 1, dtype=getattr(torch, dtype), device="cuda")
+    b = torch.zeros(_INV_N, dtype=getattr(torch, dtype), device="cuda")
+    kernel(a, b)
+    torch.testing.assert_close(b, _invariant_reference(which, a), atol=0, rtol=0)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("program", [atomic_add_invariant_shared_program, atomic_add_invariant_memory_order_program])
+def test_atomic_add_invariant_shared_and_memory_order(program):
+    a = torch.arange(1, _INV_EXTENT + 1, dtype=torch.float16, device="cuda")
+    kernel = program()
+    assert "AtomicAddx" not in kernel.get_kernel_source()
+    b = torch.zeros(_INV_N, dtype=torch.float16, device="cuda")
+    kernel(a, b)
+    torch.testing.assert_close(b, _invariant_reference(2, a), atol=0, rtol=0)
+
+
+@tilelang.jit
+def atomic_add_dynamic_rows_program(indirect):
+    rows = T.dynamic("rows")
+
+    @T.prim_func
+    def main(A: T.Tensor((4, 256), T.bfloat16), B: T.Tensor((rows, 256), T.float32), indices: T.Tensor((4,), T.int64)):
+        with T.Kernel(1, threads=128):
+            values = T.alloc_fragment((4, 256), T.float32)
+            for i, j in T.Parallel(4, 256):
+                values[i, j] = A[i, j]
+                if indirect:
+                    T.atomic_add(B[indices[i], j], values[i, j])
+                else:
+                    T.atomic_add(B[i, j], values[i, j])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+@pytest.mark.parametrize("indirect", [False, True])
+def test_atomic_add_dynamic_rows_keep_x4(indirect):
+    """Dynamic/indirect row offsets need int64 arithmetic but retain x4 lanes."""
+    kernel = atomic_add_dynamic_rows_program(indirect)
+    assert "AtomicAddx4" in kernel.get_kernel_source()
+    a = torch.randint(1, 5, (4, 256), device="cuda").to(torch.bfloat16)
+    b = torch.zeros((8, 256), dtype=torch.float32, device="cuda")
+    indices = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cuda")
+    kernel(a, b, indices)
+    ref = torch.zeros_like(b)
+    ref.index_add_(0, indices if indirect else torch.arange(4, device="cuda"), a.float())
+    torch.testing.assert_close(b, ref, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

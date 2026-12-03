@@ -9,7 +9,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang import tvm as tvm
-import tilelang.language as T
+import tilelang.cpu.language as T
 
 
 def matmul(M, N, K, block_M, block_N, block_K, trans_A=False, trans_B=False, dtype=T.float32, accum_dtype=T.float32):
@@ -52,16 +52,6 @@ def ref_matmul(A, B, trans_A, trans_B):
     return torch.matmul(A.float(), B.float()).to(A.dtype)
 
 
-def run_gemm_codegen(M, N, K, block_M, block_N, block_K, trans_A=False, trans_B=False):
-    func = matmul(M, N, K, block_M, block_N, block_K, trans_A, trans_B)
-    with tvm.target.Target("c"):
-        artifact = tilelang.lower(func, target="c", target_host="c")
-    code = artifact.kernel_source
-    assert code is not None, "Code generation failed"
-    assert "matmul" in code or "main" in code, "Generated code missing kernel function"
-    return code
-
-
 def run_gemm_compile(M, N, K, block_M, block_N, block_K, trans_A=False, trans_B=False, dtype=T.float32):
     func = matmul(M, N, K, block_M, block_N, block_K, trans_A, trans_B, dtype=dtype)
     with tvm.target.Target("c"):
@@ -77,25 +67,6 @@ def run_gemm_compile(M, N, K, block_M, block_N, block_K, trans_A=False, trans_B=
     C_ref = ref_matmul(A, B, trans_A, trans_B)
 
     tilelang.testing.torch_assert_close(C, C_ref, atol=1e-2, rtol=1e-2)
-
-
-# --- Codegen tests ---
-
-
-def test_codegen_basic():
-    run_gemm_codegen(128, 128, 128, 64, 64, 64)
-
-
-def test_codegen_rectangular():
-    run_gemm_codegen(256, 512, 128, 64, 64, 64)
-
-
-def test_codegen_trans_A():
-    run_gemm_codegen(128, 128, 128, 64, 64, 64, trans_A=True)
-
-
-def test_codegen_trans_B():
-    run_gemm_codegen(128, 128, 128, 64, 64, 64, trans_B=True)
 
 
 # --- Compile + correctness tests ---
@@ -124,6 +95,28 @@ def test_gemm_f32_nt():
 
 def test_gemm_f32_tt():
     run_gemm_compile(128, 128, 128, 64, 64, 64, trans_A=True, trans_B=True)
+
+
+def test_gemm_clear_accum_only_clears_output_region():
+    @T.prim_func
+    def main(
+        A: T.Tensor((2, 2), T.float32),
+        B: T.Tensor((2, 2), T.float32),
+        C: T.Tensor((4, 4), T.float32),
+    ):
+        with T.Kernel(1):
+            T.gemm(A, B, C[1:3, 1:3], clear_accum=True)
+
+    kernel = tilelang.compile(main, target="c", target_host="c", execution_backend="cython")
+    a = torch.ones((2, 2), dtype=torch.float32)
+    b = torch.ones((2, 2), dtype=torch.float32)
+    c = torch.full((4, 4), 7, dtype=torch.float32)
+    expected = torch.full((4, 4), 7, dtype=torch.float32)
+    expected[1:3, 1:3] = 2
+
+    kernel(a, b, c)
+
+    torch.testing.assert_close(c, expected)
 
 
 if __name__ == "__main__":

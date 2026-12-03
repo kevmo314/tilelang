@@ -63,8 +63,7 @@ def main(
     A: T.Tensor((m,), dtype),
     B: T.Tensor((m + n,), dtype),
     C: T.Tensor((n * k,), dtype),
-):
-    ...
+): ...
 ```
 
 This enables enforcing cross-tensor relationships like `len(B) == m + n` and `len(C) == n * k` at runtime.
@@ -88,6 +87,8 @@ Passing `None` raises: `main.A_handle is expected to have non-NULL pointer`.
 2) Still must be non-NULL (constant-true branch)
 ```python
 some_cond: bool = True
+
+
 @T.prim_func
 def main(A: T.Tensor((M, K), dtype)):
     if some_cond:
@@ -97,6 +98,8 @@ def main(A: T.Tensor((M, K), dtype)):
 3) Nullable (constant-false branch, statically unreachable)
 ```python
 some_cond: bool = False
+
+
 @T.prim_func
 def main(A: T.Tensor((M, K), dtype)):
     if some_cond:
@@ -117,6 +120,51 @@ Since `some_cond` is only known at runtime, static analysis cannot prove `A` is 
 ## Device Type Codes (DLPack)
 Supported and referenced device codes in error messages: `1=CPU, 2=CUDA, 7=Vulkan, 8=Metal, 10=ROCM, 14=OneAPI, 15=WebGPU`.
 Kernels assert that `device_type` matches the target backend, and require `device_id` consistency across tensors.
+
+### Explicit mapped host parameters (CUDA and Ascend)
+
+`T.annotate_host_mapped_buffers(*buffers)` declares external tensor parameters
+whose storage is mapped host memory accessible to the executing device:
+
+```python
+@T.prim_func
+def affine(src: T.Tensor((N,), T.float32), dst: T.Tensor((N,), T.float32)):
+    T.annotate_host_mapped_buffers(dst)
+    with T.Kernel(T.ceildiv(N, 128), threads=128) as block:
+        for lane in T.Parallel(128):
+            i = block * 128 + lane
+            if i < N:
+                dst[i] = src[i] * 2 + 1
+```
+
+Compile this CUDA example with `target="cuda"` and
+`execution_backend="cython"` or `"tvm_ffi"`.
+Pass a preallocated CPU tensor, for example
+`torch.empty(N, dtype=torch.float32, pin_memory=True)`, as `dst`. Its PyTorch
+device remains CPU. The launcher validates the CUDA registration and resolves
+the device pointer; it does not assume that host and device addresses match.
+Ordinary pageable CPU tensors and CUDA tensors are rejected for annotated
+parameters. Unannotated parameters retain their existing device requirements,
+and dtype, shape, rank, and stride checks remain enabled.
+
+The annotation applies to the whole function. Multiple calls are merged into
+the `tl.host_mapped_params` function attribute, which records parameter indices
+and survives IR serialization and kernel cache restoration. It does not change
+the buffer's `global` scope. Only external buffer parameters may be annotated;
+annotated outputs cannot be allocated via `out_idx` or `T.empty`. Targets other
+than CUDA and Ascend, and other execution backends currently reject the annotation.
+
+Mapped parameters use the current execution context; device tensor arguments
+must be on that device. Host tensors do not supply an execution device ID. Views use
+their actual data pointer and declared strides, including nonzero storage offsets.
+
+This feature supports direct global loads and stores without a D2H copy or a
+global `skip_tensor_validation`. It does not register memory or synchronize
+execution. Keep the tensor storage and its mapping alive until device work finishes,
+and synchronize the relevant stream or event before the CPU reads or reuses it.
+For CUDA Graphs and NPU Graphs, preallocate before capture and retain the same storage and
+mapping throughout replay. Replays reuse captured pointers and do not rerun host
+validation. Concurrent steps need separate output storage or explicit ordering.
 
 ---
 
@@ -201,6 +249,7 @@ def matmul_relu_kernel(
             T.gemm(A_shared, B_shared, C_local)
         T.copy(C_local, C[by * block_M, bx * block_N])
 
+
 # For debugging, print the host source
 print(matmul_relu_kernel.get_host_source())
 ```
@@ -258,8 +307,8 @@ print(fn.get_host_source())
 ```python
 import torch
 
-A = torch.empty((M, K), device='cuda', dtype=torch.float16)
-B = torch.empty((K, N), device='cuda', dtype=torch.float16)
+A = torch.empty((M, K), device="cuda", dtype=torch.float16)
+B = torch.empty((K, N), device="cuda", dtype=torch.float16)
 # Missing C
 fn(A, B)
 ```
@@ -271,8 +320,8 @@ Fix: pass all arguments per the signature.
 ```python
 import torch
 
-B = torch.empty((K, N), device='cuda', dtype=torch.float16)
-C = torch.empty((M, N), device='cuda', dtype=torch.float16)
+B = torch.empty((K, N), device="cuda", dtype=torch.float16)
+C = torch.empty((M, N), device="cuda", dtype=torch.float16)
 fn(1, B, C)
 ```
 Expected: `<kernel>: Expect arg[0] to be pointer`.
@@ -283,9 +332,9 @@ Fix: pass a DLPack-compatible tensor (e.g., torch.Tensor).
 ```python
 import torch
 
-A = torch.empty((M, K, 1), device='cuda', dtype=torch.float16)  # rank=3
-B = torch.empty((K, N), device='cuda', dtype=torch.float16)
-C = torch.empty((M, N), device='cuda', dtype=torch.float16)
+A = torch.empty((M, K, 1), device="cuda", dtype=torch.float16)  # rank=3
+B = torch.empty((K, N), device="cuda", dtype=torch.float16)
+C = torch.empty((M, N), device="cuda", dtype=torch.float16)
 fn(A, B, C)
 ```
 Expected: `<kernel>.A_handle.ndim is expected to equal 2, but got mismatched ndim`.
@@ -296,9 +345,9 @@ Fix: ensure runtime rank equals compiled rank.
 ```python
 import torch
 
-A = torch.empty((M, K), device='cuda', dtype=torch.float32)  # should be float16
-B = torch.empty((K, N), device='cuda', dtype=torch.float16)
-C = torch.empty((M, N), device='cuda', dtype=torch.float16)
+A = torch.empty((M, K), device="cuda", dtype=torch.float32)  # should be float16
+B = torch.empty((K, N), device="cuda", dtype=torch.float16)
+C = torch.empty((M, N), device="cuda", dtype=torch.float16)
 fn(A, B, C)
 ```
 Expected: `<kernel>.A_handle.dtype is expected to be float16, but got incompatible dtype`.
@@ -309,9 +358,9 @@ Fix: `A = A.to(torch.float16)` or create with the correct dtype.
 ```python
 import torch
 
-A = torch.empty((M, K + 1), device='cuda', dtype=torch.float16)  # K mismatched
-B = torch.empty((K, N), device='cuda', dtype=torch.float16)
-C = torch.empty((M, N), device='cuda', dtype=torch.float16)
+A = torch.empty((M, K + 1), device="cuda", dtype=torch.float16)  # K mismatched
+B = torch.empty((K, N), device="cuda", dtype=torch.float16)
+C = torch.empty((M, N), device="cuda", dtype=torch.float16)
 fn(A, B, C)
 ```
 Expected: `Argument <kernel>.A_handle.shape[i] has an unsatisfied constraint: ... == <expected>`.
@@ -322,10 +371,10 @@ Fix: satisfy linear constraints and constants across tensors.
 ```python
 import torch
 
-A = torch.empty((M, K), device='cuda', dtype=torch.float16)
+A = torch.empty((M, K), device="cuda", dtype=torch.float16)
 A_nc = A.t()  # transpose -> non-contiguous
-B = torch.empty((K, N), device='cuda', dtype=torch.float16)
-C = torch.empty((M, N), device='cuda', dtype=torch.float16)
+B = torch.empty((K, N), device="cuda", dtype=torch.float16)
+C = torch.empty((M, N), device="cuda", dtype=torch.float16)
 fn(A_nc, B, C)
 ```
 Expected: `Argument <kernel>.A_handle.strides[1] has an unsatisfied constraint: ... == 1`.
@@ -336,9 +385,9 @@ Fix: pass `A_nc.contiguous()` or align the layout expectation in the kernel.
 ```python
 import torch
 
-A = torch.empty((M, K), device='cpu', dtype=torch.float16)
-B = torch.empty((K, N), device='cpu', dtype=torch.float16)
-C = torch.empty((M, N), device='cpu', dtype=torch.float16)
+A = torch.empty((M, K), device="cpu", dtype=torch.float16)
+B = torch.empty((K, N), device="cpu", dtype=torch.float16)
+C = torch.empty((M, N), device="cpu", dtype=torch.float16)
 fn(A, B, C)  # CUDA-targeted kernel
 ```
 Expected: `<kernel>.A_handle.device_type mismatch [expected: 2 (cuda)] ...`.
@@ -349,9 +398,9 @@ Fix: move tensors to the CUDA device.
 ```python
 import torch
 
-A = torch.empty((M, K), device='cuda:0', dtype=torch.float16)
-B = torch.empty((K, N), device='cuda:1', dtype=torch.float16)
-C = torch.empty((M, N), device='cuda:0', dtype=torch.float16)
+A = torch.empty((M, K), device="cuda:0", dtype=torch.float16)
+B = torch.empty((K, N), device="cuda:1", dtype=torch.float16)
+C = torch.empty((M, N), device="cuda:0", dtype=torch.float16)
 fn(A, B, C)
 ```
 Expected: `Argument <kernel>.B_handle.device_id has an unsatisfied constraint: ... == ...`.
@@ -369,12 +418,14 @@ Fix: ensure valid underlying storage; in PyTorch scenarios, avoid constructing t
 ```python
 import tilelang.language as T
 
+
 @T.prim_func
 def scalar_check(x: T.int32, flag: T.bool()):
     T.evaluate(0)
 
+
 scalar_check(1.0, True)  # x is float -> Expect arg[0] to be int
-scalar_check(1, 2.5)     # flag is float -> Expect arg[1] to be boolean
+scalar_check(1, 2.5)  # flag is float -> Expect arg[1] to be boolean
 ```
 
 Fix: pass correct scalar types, e.g., `scalar_check(1, True)`.
